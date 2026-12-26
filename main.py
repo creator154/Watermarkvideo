@@ -15,6 +15,7 @@ from telegram.ext import (
     ContextTypes,
     filters,
 )
+from telegram.request import HTTPXRequest
 
 # ---------------- CONFIG ----------------
 
@@ -39,6 +40,7 @@ sem = asyncio.Semaphore(1)
 # ---------------- START ----------------
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
     await update.message.reply_text(
         "Namaste! 👋\n\n"
         "Video bhejo. Uske baad watermark text ya transparent PNG logo bhejo.\n\n"
@@ -49,6 +51,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ---------------- CANCEL ----------------
 
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
     uid = update.effective_user.id
 
     pending.pop(uid, None)
@@ -66,6 +69,7 @@ async def media(update: Update, context: ContextTypes.DEFAULT_TYPE):
     uid = update.effective_user.id
 
     if uid in busy:
+
         await m.reply_text(
             "Aapki pichhli video process ho rahi hai. Kripya wait karein."
         )
@@ -139,7 +143,13 @@ async def media(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def get_local(bot, file_id, target):
 
-    f = await bot.get_file(file_id)
+    f = await bot.get_file(
+        file_id,
+        read_timeout=600,
+        write_timeout=600,
+        connect_timeout=60,
+        pool_timeout=60
+    )
 
     src = Path(f.file_path)
 
@@ -165,9 +175,13 @@ async def process(bot, chat, uid, video, mark):
                 inp = f"{d}/input"
                 out = f"{d}/output.mp4"
 
-                # Download video
+                # DOWNLOAD VIDEO
+
+                logging.info("Downloading video for user %s", uid)
 
                 await get_local(bot, video, inp)
+
+                logging.info("Video downloaded successfully")
 
                 cmd = [
                     "ffmpeg",
@@ -217,15 +231,15 @@ async def process(bot, chat, uid, video, mark):
                         "-map", "0:v:0"
                     ]
 
-                # OUTPUT SETTINGS
+                # FAST OUTPUT SETTINGS
 
                 cmd += [
                     "-map", "0:a?",
                     "-c:v", "libx264",
-                    "-preset", "veryfast",
-                    "-crf", "23",
+                    "-preset", "ultrafast",
+                    "-crf", "28",
                     "-pix_fmt", "yuv420p",
-                    "-threads", "2",
+                    "-threads", "4",
                     "-c:a", "aac",
                     "-b:a", "128k",
                     "-movflags", "+faststart",
@@ -233,6 +247,8 @@ async def process(bot, chat, uid, video, mark):
                 ]
 
                 # RUN FFMPEG
+
+                logging.info("Starting FFmpeg for user %s", uid)
 
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
@@ -247,6 +263,8 @@ async def process(bot, chat, uid, video, mark):
                     raise RuntimeError(
                         err.decode(errors="replace")[-2000:]
                     )
+
+                logging.info("FFmpeg completed successfully")
 
                 # CHECK OUTPUT
 
@@ -270,6 +288,8 @@ async def process(bot, chat, uid, video, mark):
 
                 # SEND VIDEO
 
+                logging.info("Uploading processed video")
+
                 with open(out, "rb") as f:
 
                     await bot.send_video(
@@ -281,6 +301,8 @@ async def process(bot, chat, uid, video, mark):
                         connect_timeout=60,
                         pool_timeout=60
                     )
+
+                logging.info("Video sent successfully to user %s", uid)
 
     except Exception:
 
@@ -316,7 +338,11 @@ async def ready(app):
 
         try:
 
-            await app.bot.get_me()
+            await app.bot.get_me(
+                read_timeout=60,
+                connect_timeout=30
+            )
+
             logging.info("Local Telegram Bot API connected")
             return
 
@@ -356,12 +382,30 @@ if __name__ == "__main__":
 
     try:
 
+        request = HTTPXRequest(
+            connection_pool_size=10,
+            read_timeout=600,
+            write_timeout=600,
+            connect_timeout=60,
+            pool_timeout=60
+        )
+
+        updates_request = HTTPXRequest(
+            connection_pool_size=2,
+            read_timeout=60,
+            write_timeout=30,
+            connect_timeout=30,
+            pool_timeout=30
+        )
+
         app = (
             Application.builder()
             .token(TOKEN)
             .base_url("http://127.0.0.1:8081/bot")
             .base_file_url("http://127.0.0.1:8081/file/bot")
             .local_mode(True)
+            .request(request)
+            .get_updates_request(updates_request)
             .post_init(ready)
             .build()
         )
