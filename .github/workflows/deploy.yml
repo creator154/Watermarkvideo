@@ -1,0 +1,25 @@
+name: Deploy Watermark Bot
+
+on:
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      HEROKU_API_KEY: ${{ HRKU-AA77EFQTVGeVcmFukoOZfX2utuP7k6SaKIQmz3LgMaFg_____wYHbJ9p9Wa4 }}
+      HEROKU_APP_NAME: ${{ watermark12 }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Heroku CLI
+        run: npm install -g heroku
+
+      - name: Deploy worker
+        run: |
+          heroku stack:set container -a "$HEROKU_APP_NAME"
+          heroku container:login
+          heroku container:push worker -a "$HEROKU_APP_NAME"
+          heroku container:release worker -a "$HEROKU_APP_NAME"
+          heroku ps:scale worker=1 -a "$HEROKU_APP_NAME"
