@@ -1,3 +1,4 @@
+
 name: Deploy Watermark Bot
 
 on:
@@ -6,9 +7,10 @@ on:
 jobs:
   deploy:
     runs-on: ubuntu-latest
+
     env:
-      HEROKU_API_KEY: ${{ HRKU-AA77EFQTVGeVcmFukoOZfX2utuP7k6SaKIQmz3LgMaFg_____wYHbJ9p9Wa4 }}
-      HEROKU_APP_NAME: ${{ watermark12 }}
+      HEROKU_API_KEY: ${{ secrets.HEROKU_API_KEY }}
+      HEROKU_APP_NAME: ${{ secrets.HEROKU_APP_NAME }}
 
     steps:
       - uses: actions/checkout@v4
@@ -16,7 +18,7 @@ jobs:
       - name: Install Heroku CLI
         run: npm install -g heroku
 
-      - name: Deploy worker
+      - name: Deploy Docker Worker
         run: |
           heroku stack:set container -a "$HEROKU_APP_NAME"
           heroku container:login
