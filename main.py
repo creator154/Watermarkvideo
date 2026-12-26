@@ -1,4 +1,3 @@
-
 import asyncio
 import os
 import shutil
@@ -40,10 +39,11 @@ sem = asyncio.Semaphore(1)
 # ---------------- START ----------------
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
     await update.message.reply_text(
         "Namaste! 👋\n\n"
-        "Video bhejo. Uske baad watermark text ya transparent PNG logo bhejo.\n\n"
+        "Video bhejo. Uske baad watermark text "
+        "ya transparent PNG logo bhejo.\n\n"
+        "Watermark upar right side mein lagega.\n\n"
         "/cancel - Pending video cancel karne ke liye."
     )
 
@@ -51,9 +51,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ---------------- CANCEL ----------------
 
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
     uid = update.effective_user.id
-
     pending.pop(uid, None)
 
     await update.message.reply_text(
@@ -64,14 +62,13 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ---------------- MEDIA HANDLER ----------------
 
 async def media(update: Update, context: ContextTypes.DEFAULT_TYPE):
-
     m = update.message
     uid = update.effective_user.id
 
     if uid in busy:
-
         await m.reply_text(
-            "Aapki pichhli video process ho rahi hai. Kripya wait karein."
+            "Aapki pichhli video process ho rahi hai. "
+            "Kripya wait karein."
         )
         return
 
@@ -83,34 +80,28 @@ async def media(update: Update, context: ContextTypes.DEFAULT_TYPE):
         m.document and
         (m.document.mime_type or "").startswith("video/")
     ):
-
         pending[uid] = obj.file_id
 
         await m.reply_text(
             "Video mil gayi! ✅\n\n"
-            "Ab watermark text bhejo ya transparent PNG logo File ke roop mein bhejo."
+            "Ab watermark text bhejo ya transparent PNG "
+            "logo File ke roop mein bhejo."
         )
         return
 
-    # WATERMARK CHECK
-
     if uid not in pending:
-
         await m.reply_text("Pehle video bhejo.")
         return
 
     # PNG WATERMARK
 
     if m.document and (m.document.mime_type or "") == "image/png":
-
         mark = ("png", m.document.file_id)
 
     # TEXT WATERMARK
 
     elif m.text:
-
         if len(m.text) > 100:
-
             await m.reply_text(
                 "Watermark text 100 characters tak rakho."
             )
@@ -119,19 +110,18 @@ async def media(update: Update, context: ContextTypes.DEFAULT_TYPE):
         mark = ("text", m.text)
 
     else:
-
         await m.reply_text(
             "Watermark ke liye text ya PNG file bhejo."
         )
         return
 
     video = pending.pop(uid)
-
     busy.add(uid)
 
     await m.reply_text(
         "Watermark lag raha hai... ⏳\n\n"
-        "Video ke size ke hisaab se time lagega."
+        "Watermark upar right side mein lagega. "
+        "Kripya wait karein."
     )
 
     context.application.create_task(
@@ -142,7 +132,6 @@ async def media(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # ---------------- DOWNLOAD ----------------
 
 async def get_local(bot, file_id, target):
-
     f = await bot.get_file(
         file_id,
         read_timeout=600,
@@ -154,33 +143,22 @@ async def get_local(bot, file_id, target):
     src = Path(f.file_path)
 
     if not src.is_file():
+        raise RuntimeError("Local Bot API file path unavailable")
 
-        raise RuntimeError(
-            "Local Bot API file path unavailable: " + str(src)
-        )
-
-    shutil.copyfile(src, target)
+    await asyncio.to_thread(shutil.copyfile, src, target)
 
 
 # ---------------- VIDEO PROCESSING ----------------
 
 async def process(bot, chat, uid, video, mark):
-
     try:
-
         async with sem:
-
             with tempfile.TemporaryDirectory() as d:
-
                 inp = f"{d}/input"
                 out = f"{d}/output.mp4"
 
-                # DOWNLOAD VIDEO
-
-                logging.info("Downloading video for user %s", uid)
-
+                logging.info("Downloading video")
                 await get_local(bot, video, inp)
-
                 logging.info("Video downloaded successfully")
 
                 cmd = [
@@ -191,43 +169,37 @@ async def process(bot, chat, uid, video, mark):
                     "-i", inp
                 ]
 
-                # PNG WATERMARK
+                # PNG WATERMARK - TOP RIGHT
 
                 if mark[0] == "png":
-
                     logo = f"{d}/logo.png"
-
                     await get_local(bot, mark[1], logo)
 
                     cmd += [
                         "-i", logo,
                         "-filter_complex_threads", "1",
                         "-filter_complex",
-                        "[1:v]scale=240:-1,format=rgba,colorchannelmixer=aa=0.65[wm];"
-                        "[0:v][wm]overlay=main_w-overlay_w-20:main_h-overlay_h-20[v]",
+                        "[1:v]scale=240:-1,format=rgba[wm];"
+                        "[0:v][wm]overlay=main_w-overlay_w-40:40[v]",
                         "-map", "[v]"
                     ]
 
-                # TEXT WATERMARK
+                # BOLD TEXT WATERMARK - TOP RIGHT
 
                 else:
-
                     p = Path(d) / "text.txt"
-
-                    p.write_text(
-                        mark[1],
-                        encoding="utf-8"
-                    )
+                    p.write_text(mark[1], encoding="utf-8")
 
                     cmd += [
                         "-vf",
-                        f"drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:"
+                        "drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:"
                         f"textfile={p}:expansion=none:"
-                        f"fontsize=h/28:"
-                        f"fontcolor=white@0.65:"
-                        f"shadowcolor=black@0.4:"
-                        f"shadowx=1:shadowy=1:"
-                        f"x=w-tw-20:y=h-th-20",
+                        "fontsize=h/20:"
+                        "fontcolor=white:"
+                        "borderw=2:bordercolor=black:"
+                        "shadowcolor=black@0.5:"
+                        "shadowx=2:shadowy=2:"
+                        "x=w-tw-40:y=40",
                         "-map", "0:v:0"
                     ]
 
@@ -246,9 +218,7 @@ async def process(bot, chat, uid, video, mark):
                     out
                 ]
 
-                # RUN FFMPEG
-
-                logging.info("Starting FFmpeg for user %s", uid)
+                logging.info("Starting FFmpeg")
 
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
@@ -259,39 +229,30 @@ async def process(bot, chat, uid, video, mark):
                 _, err = await proc.communicate()
 
                 if proc.returncode != 0:
-
                     raise RuntimeError(
                         err.decode(errors="replace")[-2000:]
                     )
 
                 logging.info("FFmpeg completed successfully")
 
-                # CHECK OUTPUT
-
                 if not os.path.exists(out):
-
                     raise RuntimeError("Output video not created")
 
                 size = os.path.getsize(out)
 
                 if size == 0:
-
                     raise RuntimeError("Output video is empty")
 
                 if size > 2_000_000_000:
-
                     await bot.send_message(
                         chat,
-                        "Output video Telegram ki 2GB upload limit se badi hai."
+                        "Output video 2GB se badi hai."
                     )
                     return
-
-                # SEND VIDEO
 
                 logging.info("Uploading processed video")
 
                 with open(out, "rb") as f:
-
                     await bot.send_video(
                         chat,
                         video=f,
@@ -302,52 +263,41 @@ async def process(bot, chat, uid, video, mark):
                         pool_timeout=60
                     )
 
-                logging.info("Video sent successfully to user %s", uid)
+                logging.info("Video sent successfully")
 
     except Exception:
-
         logging.exception("Video processing failed")
 
         try:
-
             await bot.send_message(
                 chat,
                 "Video process nahi hui. Kripya dobara try karein."
             )
-
         except Exception:
-
             logging.exception("Error message could not be sent")
 
     finally:
-
         busy.discard(uid)
 
 
 # ---------------- BOT API READY ----------------
 
 async def ready(app):
-
     for _ in range(60):
-
         if server.poll() is not None:
-
             raise RuntimeError(
                 f"Telegram Bot API server exited: {server.returncode}"
             )
 
         try:
-
             await app.bot.get_me(
                 read_timeout=60,
                 connect_timeout=30
             )
-
             logging.info("Local Telegram Bot API connected")
             return
 
         except Exception:
-
             await asyncio.sleep(2)
 
     raise RuntimeError("Local Bot API server not ready")
@@ -356,11 +306,9 @@ async def ready(app):
 # ---------------- MAIN ----------------
 
 if __name__ == "__main__":
-
     os.makedirs("/tmp/telegram", exist_ok=True)
 
     if not os.path.isfile(BOT_API):
-
         raise FileNotFoundError(
             f"Telegram Bot API executable not found: {BOT_API}"
         )
@@ -381,7 +329,6 @@ if __name__ == "__main__":
     )
 
     try:
-
         request = HTTPXRequest(
             connection_pool_size=10,
             read_timeout=600,
@@ -410,13 +357,8 @@ if __name__ == "__main__":
             .build()
         )
 
-        app.add_handler(
-            CommandHandler("start", start)
-        )
-
-        app.add_handler(
-            CommandHandler("cancel", cancel)
-        )
+        app.add_handler(CommandHandler("start", start))
+        app.add_handler(CommandHandler("cancel", cancel))
 
         app.add_handler(
             MessageHandler(
@@ -434,7 +376,6 @@ if __name__ == "__main__":
         )
 
     finally:
-
         server.terminate()
 
         try:
