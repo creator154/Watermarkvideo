@@ -1,384 +1,307 @@
-import asyncio
 import os
+import asyncio
+import logging
 import shutil
 import tempfile
-import logging
-import subprocess
+import json
 from pathlib import Path
 
 from telegram import Update
 from telegram.ext import (
-    Application,
-    CommandHandler,
-    MessageHandler,
-    ContextTypes,
-    filters,
+    Application, CommandHandler,
+    MessageHandler, ContextTypes, filters
 )
-from telegram.request import HTTPXRequest
-
-# ---------------- CONFIG ----------------
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(levelname)s - %(message)s"
 )
-
 logging.getLogger("httpx").setLevel(logging.WARNING)
+log = logging.getLogger(__name__)
 
 TOKEN = os.environ["BOT_TOKEN"]
 API_ID = os.environ["TELEGRAM_API_ID"]
 API_HASH = os.environ["TELEGRAM_API_HASH"]
 
-BOT_API = "/usr/local/bin/telegram-bot-api"
+LOGO = Path(__file__).resolve().parent / "logo.jpg"
+API_URL = "http://127.0.0.1:8081"
 
 pending = {}
 busy = set()
 sem = asyncio.Semaphore(1)
 
 
-# ---------------- START ----------------
+async def run_cmd(*args):
+    proc = await asyncio.create_subprocess_exec(
+        *map(str, args),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(
+            proc.communicate(), timeout=3600
+        )
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        raise RuntimeError("Processing timeout")
+
+    if proc.returncode != 0:
+        raise RuntimeError(stderr.decode(errors="replace")[-2000:])
+    return stdout
+
+
+async def probe(path):
+    data = await run_cmd(
+        "ffprobe", "-v", "error",
+        "-show_streams", "-show_format",
+        "-of", "json", path
+    )
+    info = json.loads(data)
+    video = next(
+        s for s in info["streams"]
+        if s["codec_type"] == "video"
+        and not s.get("disposition", {}).get("attached_pic")
+    )
+    return info, video
+
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "Namaste! 👋\n\n"
-        "Video bhejo. Uske baad watermark text "
-        "ya transparent PNG logo bhejo.\n\n"
-        "Watermark upar right side mein lagega.\n\n"
-        "/cancel - Pending video cancel karne ke liye."
+        "Video bhejo, chhota logo top-left mein lagega.\n"
+        "Video ka original size aur shape maintain rahega."
     )
 
 
-# ---------------- CANCEL ----------------
-
-async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-    pending.pop(uid, None)
-
-    await update.message.reply_text(
-        "Pending video cancel ho gaya."
-    )
-
-
-# ---------------- MEDIA HANDLER ----------------
-
-async def media(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    m = update.message
+async def receive_video(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+):
+    msg = update.message
     uid = update.effective_user.id
 
     if uid in busy:
-        await m.reply_text(
-            "Aapki pichhli video process ho rahi hai. "
-            "Kripya wait karein."
-        )
+        await msg.reply_text("Pehle wali video process ho rahi hai.")
         return
 
-    obj = m.video or m.document
-
-    # VIDEO RECEIVED
-
-    if m.video or (
-        m.document and
-        (m.document.mime_type or "").startswith("video/")
-    ):
-        pending[uid] = obj.file_id
-
-        await m.reply_text(
-            "Video mil gayi! ✅\n\n"
-            "Ab watermark text bhejo ya transparent PNG "
-            "logo File ke roop mein bhejo."
-        )
+    media = msg.video or msg.document
+    if not media:
         return
 
-    if uid not in pending:
-        await m.reply_text("Pehle video bhejo.")
+    pending[uid] = media.file_id
+    await msg.reply_text(
+        "Video mil gayi! Ab watermark ka text bhejo.\n"
+        "Sirf logo chahiye to /logo bhejo."
+    )
+
+
+async def process(update, context, text=""):
+    msg = update.message
+    uid = update.effective_user.id
+
+    if uid in busy:
+        await msg.reply_text("Video already process ho rahi hai.")
         return
 
-    # PNG WATERMARK
-
-    if m.document and (m.document.mime_type or "") == "image/png":
-        mark = ("png", m.document.file_id)
-
-    # TEXT WATERMARK
-
-    elif m.text:
-        if len(m.text) > 100:
-            await m.reply_text(
-                "Watermark text 100 characters tak rakho."
-            )
-            return
-
-        mark = ("text", m.text)
-
-    else:
-        await m.reply_text(
-            "Watermark ke liye text ya PNG file bhejo."
-        )
+    file_id = pending.get(uid)
+    if not file_id:
+        await msg.reply_text("Pehle video bhejo.")
         return
 
-    video = pending.pop(uid)
+    if not LOGO.exists():
+        await msg.reply_text("logo.jpg repo mein nahi mila.")
+        return
+
     busy.add(uid)
-
-    await m.reply_text(
-        "Watermark lag raha hai... ⏳\n\n"
-        "Watermark upar right side mein lagega. "
-        "Kripya wait karein."
+    status = await msg.reply_text(
+        "⏳ Watermark lag raha hai...\n"
+        "Logo top-left mein lagega. Please wait."
     )
 
-    context.application.create_task(
-        process(context.bot, m.chat_id, uid, video, mark)
-    )
-
-
-# ---------------- DOWNLOAD ----------------
-
-async def get_local(bot, file_id, target):
-    f = await bot.get_file(
-        file_id,
-        read_timeout=600,
-        write_timeout=600,
-        connect_timeout=60,
-        pool_timeout=60
-    )
-
-    src = Path(f.file_path)
-
-    if not src.is_file():
-        raise RuntimeError("Local Bot API file path unavailable")
-
-    await asyncio.to_thread(shutil.copyfile, src, target)
-
-
-# ---------------- VIDEO PROCESSING ----------------
-
-async def process(bot, chat, uid, video, mark):
     try:
         async with sem:
-            with tempfile.TemporaryDirectory() as d:
-                inp = f"{d}/input"
-                out = f"{d}/output.mp4"
+            with tempfile.TemporaryDirectory() as tmp:
+                src = Path(tmp) / "input.mp4"
+                out = Path(tmp) / "output.mp4"
 
-                logging.info("Downloading video")
-                await get_local(bot, video, inp)
-                logging.info("Video downloaded successfully")
+                tg_file = await context.bot.get_file(file_id)
+                await tg_file.download_to_drive(custom_path=src)
 
-                cmd = [
-                    "ffmpeg",
-                    "-hide_banner",
-                    "-loglevel", "error",
-                    "-y",
-                    "-i", inp
-                ]
+                info, video = await probe(src)
+                w = int(video["width"])
+                h = int(video["height"])
 
-                # PNG WATERMARK - TOP RIGHT
+                # FFmpeg automatically applies phone rotation.
+                rotation = 0
+                for item in video.get("side_data_list", []):
+                    if "rotation" in item:
+                        rotation = int(item["rotation"])
+                if abs(rotation) % 180 == 90:
+                    w, h = h, w
 
-                if mark[0] == "png":
-                    logo = f"{d}/logo.png"
-                    await get_local(bot, mark[1], logo)
+                logo_size = max(24, int(w * 0.08))
+                margin = max(6, int(w * 0.012))
 
-                    cmd += [
-                        "-i", logo,
-                        "-filter_complex_threads", "1",
-                        "-filter_complex",
-                        "[1:v]scale=240:-1,format=rgba[wm];"
-                        "[0:v][wm]overlay=main_w-overlay_w-40:40[v]",
-                        "-map", "[v]"
-                    ]
+                # Square logo, no cropping.
+                vf = (
+                    f"[1:v]scale={logo_size}:{logo_size},"
+                    f"setsar=1[logo];"
+                    f"[0:v][logo]overlay={margin}:{margin}:"
+                    f"eof_action=repeat[marked]"
+                )
 
-                # BOLD TEXT WATERMARK - TOP RIGHT
-
+                if text:
+                    textfile = Path(tmp) / "watermark.txt"
+                    textfile.write_text(text[:80], encoding="utf-8")
+                    fontsize = max(16, int(w * 0.028))
+                    tx = logo_size + margin * 2
+                    vf += (
+                        f";[marked]drawtext="
+                        f"fontfile=/usr/share/fonts/truetype/dejavu/"
+                        f"DejaVuSans-Bold.ttf:"
+                        f"textfile={textfile}:expansion=none:"
+                        f"fontsize={fontsize}:fontcolor=white:"
+                        f"borderw=3:bordercolor=black:"
+                        f"x={tx}:y={margin}+({logo_size}-text_h)/2"
+                        f"[out]"
+                    )
                 else:
-                    p = Path(d) / "text.txt"
-                    p.write_text(mark[1], encoding="utf-8")
+                    vf += ";[marked]null[out]"
 
-                    cmd += [
-                        "-vf",
-                        "drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf:"
-                        f"textfile={p}:expansion=none:"
-                        "fontsize=h/20:"
-                        "fontcolor=white:"
-                        "borderw=2:bordercolor=black:"
-                        "shadowcolor=black@0.5:"
-                        "shadowx=2:shadowy=2:"
-                        "x=w-tw-40:y=40",
-                        "-map", "0:v:0"
-                    ]
-
-                # FAST OUTPUT SETTINGS
-
-                cmd += [
+                await run_cmd(
+                    "ffmpeg", "-y",
+                    "-i", src,
+                    "-i", LOGO,
+                    "-filter_complex_threads", "2",
+                    "-filter_complex", vf,
+                    "-map", "[out]",
                     "-map", "0:a?",
                     "-c:v", "libx264",
                     "-preset", "ultrafast",
                     "-crf", "28",
-                    "-pix_fmt", "yuv420p",
                     "-threads", "4",
-                    "-c:a", "aac",
-                    "-b:a", "128k",
+                    "-pix_fmt", "yuv420p",
+                    "-c:a", "copy",
                     "-movflags", "+faststart",
                     out
-                ]
-
-                logging.info("Starting FFmpeg")
-
-                proc = await asyncio.create_subprocess_exec(
-                    *cmd,
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.PIPE
                 )
 
-                _, err = await proc.communicate()
+                result, v = await probe(out)
+                duration = max(1, int(float(
+                    result["format"].get("duration", 1)
+                )))
 
-                if proc.returncode != 0:
-                    raise RuntimeError(
-                        err.decode(errors="replace")[-2000:]
-                    )
-
-                logging.info("FFmpeg completed successfully")
-
-                if not os.path.exists(out):
-                    raise RuntimeError("Output video not created")
-
-                size = os.path.getsize(out)
-
-                if size == 0:
-                    raise RuntimeError("Output video is empty")
-
-                if size > 2_000_000_000:
-                    await bot.send_message(
-                        chat,
-                        "Output video 2GB se badi hai."
-                    )
-                    return
-
-                logging.info("Uploading processed video")
-
-                with open(out, "rb") as f:
-                    await bot.send_video(
-                        chat,
+                with out.open("rb") as f:
+                    await context.bot.send_video(
+                        chat_id=msg.chat_id,
                         video=f,
+                        width=int(v["width"]),
+                        height=int(v["height"]),
+                        duration=duration,
                         supports_streaming=True,
                         read_timeout=600,
                         write_timeout=600,
                         connect_timeout=60,
-                        pool_timeout=60
+                        caption="✅ Watermark complete"
                     )
 
-                logging.info("Video sent successfully")
+                pending.pop(uid, None)
+                await status.delete()
 
-    except Exception:
-        logging.exception("Video processing failed")
-
-        try:
-            await bot.send_message(
-                chat,
-                "Video process nahi hui. Kripya dobara try karein."
-            )
-        except Exception:
-            logging.exception("Error message could not be sent")
-
+    except Exception as e:
+        log.exception("Video processing failed")
+        await msg.reply_text(
+            "Video process nahi ho payi. Heroku logs check karo."
+        )
     finally:
         busy.discard(uid)
 
 
-# ---------------- BOT API READY ----------------
+async def logo_command(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+):
+    await process(update, context)
 
-async def ready(app):
-    for _ in range(60):
-        if server.poll() is not None:
-            raise RuntimeError(
-                f"Telegram Bot API server exited: {server.returncode}"
-            )
 
+async def receive_text(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+):
+    if update.effective_user.id in pending:
+        await process(update, context, update.message.text)
+
+
+async def post_init(app):
+    log.info("Bot starting...")
+
+
+def main():
+    # Local Bot API server for large video files.
+    api_binary = shutil.which("telegram-bot-api")
+    if not api_binary:
+        raise RuntimeError("telegram-bot-api binary missing")
+
+    os.makedirs("/tmp/telegram-api", exist_ok=True)
+
+    api_process = None
+    import subprocess
+    import time
+    import socket
+
+    def api_ready():
         try:
-            await app.bot.get_me(
-                read_timeout=60,
-                connect_timeout=30
-            )
-            logging.info("Local Telegram Bot API connected")
-            return
+            with socket.create_connection(
+                ("127.0.0.1", 8081), timeout=1
+            ):
+                return True
+        except OSError:
+            return False
 
-        except Exception:
-            await asyncio.sleep(2)
-
-    raise RuntimeError("Local Bot API server not ready")
-
-
-# ---------------- MAIN ----------------
-
-if __name__ == "__main__":
-    os.makedirs("/tmp/telegram", exist_ok=True)
-
-    if not os.path.isfile(BOT_API):
-        raise FileNotFoundError(
-            f"Telegram Bot API executable not found: {BOT_API}"
-        )
-
-    server = subprocess.Popen(
-        [
-            BOT_API,
+    if not api_ready():
+        api_process = subprocess.Popen([
+            api_binary,
             f"--api-id={API_ID}",
             f"--api-hash={API_HASH}",
             "--local",
-            "--http-ip-address=127.0.0.1",
             "--http-port=8081",
-            "--dir=/tmp/telegram",
-            "--temp-dir=/tmp/telegram"
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=None
+            "--dir=/tmp/telegram-api"
+        ])
+        for _ in range(60):
+            if api_ready():
+                break
+            if api_process.poll() is not None:
+                raise RuntimeError("Local API server failed")
+            time.sleep(1)
+        else:
+            raise RuntimeError("Local API startup timeout")
+
+    app = (
+        Application.builder()
+        .token(TOKEN)
+        .base_url(API_URL + "/bot")
+        .base_file_url(API_URL + "/file/bot")
+        .local_mode(True)
+        .read_timeout(600)
+        .write_timeout(600)
+        .post_init(post_init)
+        .build()
     )
 
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("logo", logo_command))
+    app.add_handler(MessageHandler(
+        filters.VIDEO | filters.Document.VIDEO,
+        receive_video
+    ))
+    app.add_handler(MessageHandler(
+        filters.TEXT & ~filters.COMMAND,
+        receive_text
+    ))
+
     try:
-        request = HTTPXRequest(
-            connection_pool_size=10,
-            read_timeout=600,
-            write_timeout=600,
-            connect_timeout=60,
-            pool_timeout=60
-        )
-
-        updates_request = HTTPXRequest(
-            connection_pool_size=2,
-            read_timeout=60,
-            write_timeout=30,
-            connect_timeout=30,
-            pool_timeout=30
-        )
-
-        app = (
-            Application.builder()
-            .token(TOKEN)
-            .base_url("http://127.0.0.1:8081/bot")
-            .base_file_url("http://127.0.0.1:8081/file/bot")
-            .local_mode(True)
-            .request(request)
-            .get_updates_request(updates_request)
-            .post_init(ready)
-            .build()
-        )
-
-        app.add_handler(CommandHandler("start", start))
-        app.add_handler(CommandHandler("cancel", cancel))
-
-        app.add_handler(
-            MessageHandler(
-                filters.VIDEO |
-                filters.Document.ALL |
-                (filters.TEXT & ~filters.COMMAND),
-                media
-            )
-        )
-
-        logging.info("Bot starting...")
-
-        app.run_polling(
-            drop_pending_updates=True
-        )
-
+        app.run_polling(drop_pending_updates=True)
     finally:
-        server.terminate()
+        if api_process:
+            api_process.terminate()
 
-        try:
-            server.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            server.kill()
+
+if __name__ == "__main__":
+    main()
