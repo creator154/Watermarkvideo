@@ -1,48 +1,45 @@
-FROM debian:bookworm AS build
+#!/bin/sh
+set -eu
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    git \
-    ca-certificates \
-    cmake \
-    make \
-    g++ \
-    build-essential \
-    gperf \
-    libssl-dev \
-    zlib1g-dev \
-    && rm -rf /var/lib/apt/lists/*
+echo "Starting local Telegram Bot API..."
 
-RUN git clone --recursive --depth 1 \
-    https://github.com/tdlib/telegram-bot-api.git /src
+mkdir -p /tmp/telegram-bot-api
+mkdir -p /tmp/telegram-bot-api-temp
 
-RUN cmake -S /src -B /build \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_MAKE_PROGRAM=/usr/bin/make \
-    -DCMAKE_CXX_COMPILER=/usr/bin/g++
+telegram-bot-api \
+    --api-id="${TELEGRAM_API_ID}" \
+    --api-hash="${TELEGRAM_API_HASH}" \
+    --local \
+    --http-ip-address=127.0.0.1 \
+    --http-port=8081 \
+    --dir=/tmp/telegram-bot-api \
+    --temp-dir=/tmp/telegram-bot-api-temp &
 
-RUN cmake --build /build --target telegram-bot-api -j 2
+API_PID=$!
 
-FROM python:3.11-slim-bookworm
+READY=0
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ffmpeg \
-    libssl3 \
-    zlib1g \
-    libstdc++6 \
-    fonts-dejavu-core \
-    && rm -rf /var/lib/apt/lists/*
+for i in $(seq 1 60); do
+    if ! kill -0 "$API_PID" 2>/dev/null; then
+        echo "Telegram Bot API crashed."
+        exit 1
+    fi
 
-COPY --from=build /build/telegram-bot-api /usr/local/bin/telegram-bot-api
+    if curl -s --max-time 2 \
+        http://127.0.0.1:8081/ > /dev/null; then
+        READY=1
+        break
+    fi
 
-RUN test -x /usr/local/bin/telegram-bot-api
+    sleep 1
+done
 
-ENV PATH="/usr/local/bin:$PATH"
+if [ "$READY" -ne 1 ]; then
+    echo "Telegram Bot API startup timeout."
+    kill "$API_PID" 2>/dev/null || true
+    exit 1
+fi
 
-WORKDIR /app
+echo "Local Telegram Bot API is ready."
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
-
-COPY main.py logo.jpg ./
-
-CMD ["python", "-u", "main.py"]
+exec python -u main.py
