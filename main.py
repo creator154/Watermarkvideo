@@ -4,7 +4,10 @@ import logging
 import tempfile
 import shutil
 import json
+import math
 from pathlib import Path
+
+from PIL import Image, ImageDraw, ImageFont
 
 from telegram import Update
 from telegram.ext import (
@@ -20,17 +23,20 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(levelname)s - %(message)s"
 )
+
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 TOKEN = os.environ["BOT_TOKEN"]
-
 LOCAL_API = "http://127.0.0.1:8081"
+
+FONT = (
+    "/usr/share/fonts/truetype/dejavu/"
+    "DejaVuSans-BoldOblique.ttf"
+)
 
 pending = {}
 busy = set()
 sem = asyncio.Semaphore(1)
-
-FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-BoldOblique.ttf"
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -39,6 +45,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "1. Send your video.\n"
         "2. Send your watermark text.\n"
         "3. Get your watermarked video.\n\n"
+        "✨ Bold text with black & yellow curved underline.\n\n"
         "Use /cancel to cancel."
     )
 
@@ -53,6 +60,7 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     pending.pop(uid, None)
+
     await update.message.reply_text("❌ Cancelled.")
 
 
@@ -64,7 +72,9 @@ async def receive_video(
     msg = update.message
 
     if uid in busy:
-        await msg.reply_text("⏳ Please wait, video processing chal rahi hai.")
+        await msg.reply_text(
+            "⏳ Please wait, video processing chal rahi hai."
+        )
         return
 
     media = msg.video or msg.document
@@ -76,18 +86,8 @@ async def receive_video(
 
     await msg.reply_text(
         "✅ Video received!\n\n"
-        "✍️ Ab watermark ka text bhejo."
-    )
-
-
-def escape_drawtext(value):
-    return (
-        value.replace("\\", "\\\\")
-        .replace("'", "’")
-        .replace(":", "\\:")
-        .replace("%", "\\%")
-        .replace("\n", " ")
-        .replace("\r", " ")
+        "✍️ Ab watermark ka text bhejo.\n\n"
+        "Example: SUMIT STUDY"
     )
 
 
@@ -119,7 +119,136 @@ async def video_info(path):
     )
 
     stream = json.loads(data)["streams"][0]
+
     return int(stream["width"]), int(stream["height"])
+
+
+def curved_line(draw, x1, x2, y, rise, thickness, color):
+    top = []
+    bottom = []
+
+    steps = 100
+
+    for i in range(steps + 1):
+        t = i / steps
+
+        x = x1 + (x2 - x1) * t
+
+        curve_y = y - rise * math.sin(math.pi * t)
+
+        taper = math.sin(math.pi * t) ** 0.8
+
+        half = thickness * taper / 2
+
+        top.append((x, curve_y - half))
+        bottom.append((x, curve_y + half))
+
+    draw.polygon(top + bottom[::-1], fill=color)
+
+
+def create_watermark(text, width, height, output_path):
+    base = min(width, height)
+
+    font_size = max(16, int(base * 0.045))
+    max_width = max(40, int(width * 0.65))
+
+    font_path = FONT
+
+    if not os.path.exists(font_path):
+        font_path = (
+            "/usr/share/fonts/truetype/dejavu/"
+            "DejaVuSans-Bold.ttf"
+        )
+
+    while True:
+        font = ImageFont.truetype(font_path, font_size)
+
+        bbox = font.getbbox(text)
+
+        text_width = bbox[2] - bbox[0]
+        text_height = bbox[3] - bbox[1]
+
+        padding = max(5, int(font_size * 0.22))
+
+        if (
+            text_width + padding * 2 <= max_width
+            or font_size <= 8
+        ):
+            break
+
+        font_size -= 1
+
+    line_area = max(12, int(font_size * 0.42))
+
+    logo_width = text_width + padding * 2
+    logo_height = (
+        text_height + padding * 2 + line_area
+    )
+
+    # Supersampling for smooth text and curved lines.
+    scale = 3
+
+    image = Image.new(
+        "RGB",
+        (logo_width * scale, logo_height * scale),
+        "white"
+    )
+
+    draw = ImageDraw.Draw(image)
+
+    high_font = ImageFont.truetype(
+        font_path,
+        font_size * scale
+    )
+
+    high_bbox = draw.textbbox(
+        (0, 0),
+        text,
+        font=high_font
+    )
+
+    x = padding * scale - high_bbox[0]
+    y = padding * scale - high_bbox[1]
+
+    draw.text(
+        (x, y),
+        text,
+        font=high_font,
+        fill="#000000"
+    )
+
+    line_y = (
+        padding + text_height + line_area * 0.55
+    ) * scale
+
+    # Black curved underline.
+    curved_line(
+        draw,
+        logo_width * 0.08 * scale,
+        logo_width * 0.92 * scale,
+        line_y,
+        line_area * 0.27 * scale,
+        max(2, font_size * 0.10) * scale,
+        "#000000"
+    )
+
+    # Yellow curved accent below black line.
+    curved_line(
+        draw,
+        logo_width * 0.20 * scale,
+        logo_width * 0.80 * scale,
+        line_y + line_area * 0.32 * scale,
+        line_area * 0.22 * scale,
+        max(2, font_size * 0.075) * scale,
+        "#FFD000"
+    )
+
+    image = image.resize(
+        (logo_width, logo_height),
+        Image.Resampling.LANCZOS
+    )
+
+    image.save(output_path)
 
 
 async def receive_text(
@@ -137,75 +266,65 @@ async def receive_text(
         await msg.reply_text("📥 Pehle video bhejo.")
         return
 
-    text = msg.text.strip()
+    text = " ".join(msg.text.split())
 
     if not text or len(text) > 80:
-        await msg.reply_text("Watermark text 1 se 80 characters tak rakho.")
+        await msg.reply_text(
+            "Watermark text 1 se 80 characters tak rakho."
+        )
         return
 
     file_id = pending.pop(uid)
     busy.add(uid)
 
-    status = await msg.reply_text(
-        "⏳ Video processing start ho rahi hai...\n"
-        "Please wait."
-    )
-
     temp_dir = tempfile.mkdtemp(prefix="watermark_")
+    status = None
 
     try:
+        status = await msg.reply_text(
+            "⏳ Video processing start ho rahi hai...\n"
+            "Please wait."
+        )
+
         async with sem:
             source = Path(temp_dir) / "input.mp4"
             output = Path(temp_dir) / "watermarked.mp4"
-            textfile = Path(temp_dir) / "watermark.txt"
+            watermark = Path(temp_dir) / "watermark.png"
 
             tg_file = await context.bot.get_file(file_id)
-            await tg_file.download_to_drive(custom_path=source)
+
+            await tg_file.download_to_drive(
+                custom_path=source
+            )
 
             width, height = await video_info(source)
 
-            # Size automatically adjusts to video resolution.
-            base = min(width, height)
-            fontsize = max(16, int(base * 0.042))
-            margin = max(10, int(base * 0.025))
-            padding = max(6, int(fontsize * 0.24))
+            create_watermark(
+                text,
+                width,
+                height,
+                watermark
+            )
 
-            # Keep longer watermarks within the video.
-            estimated_width = len(text) * fontsize * 0.68
-            available_width = width - 2 * (margin + padding)
+            margin = max(
+                10,
+                int(min(width, height) * 0.025)
+            )
 
-            if estimated_width > available_width:
-                fontsize = max(
-                    12,
-                    int(fontsize * available_width / estimated_width)
-                )
-
-            textfile.write_text(text, encoding="utf-8")
-
-            font = FONT
-            if not os.path.exists(font):
-                font = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-
-            # White rectangular background, navy bold text.
-            # No image, no rounded corners, no outline.
-            vf = (
-                f"drawtext=fontfile='{font}':"
-                f"textfile='{textfile}':"
-                f"expansion=none:"
-                f"fontsize={fontsize}:"
-                f"fontcolor=0x102A56:"
-                f"box=1:"
-                f"boxcolor=white@0.95:"
-                f"boxborderw={padding}:"
-                f"x={margin + padding}:"
-                f"y={margin + padding}"
+            overlay_filter = (
+                f"[0:v][1:v]overlay="
+                f"x={margin}:y={margin}:"
+                f"format=auto,format=yuv420p[v]"
             )
 
             await run_process(
                 "ffmpeg",
                 "-y",
                 "-i", str(source),
-                "-vf", vf,
+                "-i", str(watermark),
+                "-filter_complex", overlay_filter,
+                "-map", "[v]",
+                "-map", "0:a?",
                 "-c:v", "libx264",
                 "-preset", "ultrafast",
                 "-crf", "23",
@@ -218,7 +337,9 @@ async def receive_text(
 
             out_w, out_h = await video_info(output)
 
-            await status.edit_text("📤 Video upload ho rahi hai...")
+            await status.edit_text(
+                "📤 Video upload ho rahi hai..."
+            )
 
             with open(output, "rb") as video:
                 await msg.reply_video(
@@ -229,14 +350,23 @@ async def receive_text(
                     caption="✅ Watermark successfully added!"
                 )
 
-            await status.delete()
+            try:
+                await status.delete()
+            except Exception:
+                pass
 
     except Exception as e:
         logging.exception("Watermark processing failed")
-        await status.edit_text(
-            f"❌ Video processing failed.\n\n"
+
+        error_message = (
+            "❌ Video processing failed.\n\n"
             f"Error: {str(e)[:500]}"
         )
+
+        if status:
+            await status.edit_text(error_message)
+        else:
+            await msg.reply_text(error_message)
 
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
