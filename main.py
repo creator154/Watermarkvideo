@@ -32,8 +32,8 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 log = logging.getLogger("watermark")
 
-sem = asyncio.Semaphore(1)
 busy = set()
+sem = asyncio.Semaphore(1)
 
 FONT_PATHS = [
     "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
@@ -42,7 +42,7 @@ FONT_PATHS = [
 ]
 
 
-async def run_cmd(*args, timeout=3600):
+async def run_cmd(*args, timeout=7200):
     proc = await asyncio.create_subprocess_exec(
         *args,
         stdout=asyncio.subprocess.PIPE,
@@ -69,7 +69,6 @@ async def run_cmd(*args, timeout=3600):
 
 def make_watermark(width, output):
     size = max(18, int(width * 0.038))
-
     font = None
 
     for path in FONT_PATHS:
@@ -86,20 +85,19 @@ def make_watermark(width, output):
     draw = ImageDraw.Draw(temp)
 
     bbox = draw.textbbox(
-        (0, 0),
-        WATERMARK,
-        font=font,
+        (0, 0), WATERMARK, font=font
     )
 
     tw = bbox[2] - bbox[0]
     th = bbox[3] - bbox[1]
 
-    w = tw + pad * 2
-    h = th + pad * 3
+    img = Image.new(
+        "RGBA",
+        (tw + pad * 2, th + pad * 3),
+        (0, 0, 0, 0),
+    )
 
-    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
-
     x = pad - bbox[0]
     y = pad - bbox[1]
 
@@ -122,6 +120,7 @@ def make_watermark(width, output):
     for i in range(tw + 1):
         t = i / max(1, tw)
         curve = int(3 * (1 - (2 * t - 1) ** 2))
+
         points.append(
             (pad + i, pad + th + 3 + curve)
         )
@@ -138,7 +137,7 @@ def make_watermark(width, output):
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(
         "👋 Welcome!\n\n"
-        "🎬 Video bhejo, main watermark laga kar "
+        "🎬 Video bhejo, watermark laga kar "
         "wapas bhej dunga."
     )
 
@@ -155,9 +154,9 @@ async def process_video(message, media, context, uid, status):
             png = os.path.join(workdir, "watermark.png")
 
             log.info(
-                "START user=%s size=%s MB",
+                "START user=%s size=%.1f MB",
                 uid,
-                round((media.file_size or 0) / 1024**2, 1),
+                (media.file_size or 0) / 1024**2,
             )
 
             await status.edit_text(
@@ -168,11 +167,9 @@ async def process_video(message, media, context, uid, status):
 
             tgfile = await context.bot.get_file(
                 media.file_id,
-                read_timeout=120,
+                read_timeout=180,
                 connect_timeout=30,
             )
-
-            log.info("FILE PATH RECEIVED user=%s", uid)
 
             if tgfile.file_path and os.path.isfile(tgfile.file_path):
                 src = tgfile.file_path
@@ -181,18 +178,19 @@ async def process_video(message, media, context, uid, status):
                 await tgfile.download_to_drive(
                     custom_path=src,
                     read_timeout=900,
-                    connect_timeout=30,
                     write_timeout=900,
+                    connect_timeout=30,
                 )
 
+            original_size = os.path.getsize(src)
+
             log.info(
-                "DOWNLOAD COMPLETE size=%s MB",
-                round(os.path.getsize(src) / 1024**2, 1),
+                "DOWNLOAD COMPLETE %.1f MB",
+                original_size / 1024**2,
             )
 
             width_str = await run_cmd(
-                "ffprobe",
-                "-v", "error",
+                "ffprobe", "-v", "error",
                 "-select_streams", "v:0",
                 "-show_entries", "stream=width",
                 "-of", "default=noprint_wrappers=1:nokey=1",
@@ -202,41 +200,73 @@ async def process_video(message, media, context, uid, status):
 
             width = int(width_str.splitlines()[0])
 
+            duration_str = await run_cmd(
+                "ffprobe", "-v", "error",
+                "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                src,
+                timeout=60,
+            )
+
+            duration = float(duration_str)
+
+            if duration <= 0:
+                raise RuntimeError("Invalid video duration")
+
+            # Original size ke aas-paas output target
+            total_kbps = int(
+                original_size * 8 * 0.98 / duration / 1000
+            )
+
+            audio_kbps = 96
+            video_kbps = total_kbps - audio_kbps
+
+            if video_kbps < 50:
+                raise RuntimeError("Video bitrate too low")
+
             make_watermark(width, png)
 
             margin = max(12, int(width * 0.025))
 
             await status.edit_text(
                 "🎨 Watermark lag raha hai...\n"
-                "Video ki length ke hisaab se time lagega."
-            )
-
-            log.info("FFMPEG START user=%s", uid)
-
-            await run_cmd(
-                "ffmpeg",
-                "-y",
-                "-i", src,
-                "-i", png,
-                "-filter_complex",
-                f"[0:v][1:v]overlay={margin}:{margin}[v]",
-                "-map", "[v]",
-                "-map", "0:a?",
-                "-c:v", "libx264",
-                "-preset", "ultrafast",
-                "-crf", "23",
-                "-threads", "2",
-                "-pix_fmt", "yuv420p",
-                "-c:a", "aac",
-                "-b:a", "128k",
-                "-movflags", "+faststart",
-                dst,
-                timeout=3600,
+                "⚡ Fast processing mode active."
             )
 
             log.info(
-                "FFMPEG COMPLETE size=%s MB",
-                round(os.path.getsize(dst) / 1024**2, 1),
+                "FFMPEG START user=%s bitrate=%s",
+                uid,
+                video_kbps,
+            )
+
+            await run_cmd(
+                "ffmpeg", "-y",
+                "-i", src,
+                "-i", png,
+                "-filter_complex_threads", "1",
+                "-filter_complex",
+                f"[0:v][1:v]overlay={margin}:{margin}[v]",
+                "-map", "[v]",
+                "-map", "0:a:0?",
+                "-c:v", "libx264",
+                "-preset", "ultrafast",
+                "-b:v", f"{video_kbps}k",
+                "-maxrate", f"{video_kbps}k",
+                "-bufsize", f"{video_kbps * 2}k",
+                "-threads", "2",
+                "-pix_fmt", "yuv420p",
+                "-c:a", "aac",
+                "-b:a", f"{audio_kbps}k",
+                "-movflags", "+faststart",
+                dst,
+                timeout=7200,
+            )
+
+            output_size = os.path.getsize(dst)
+
+            log.info(
+                "FFMPEG COMPLETE %.1f MB",
+                output_size / 1024**2,
             )
 
             await status.edit_text(
@@ -262,7 +292,7 @@ async def process_video(message, media, context, uid, status):
             except Exception:
                 pass
 
-    except Exception as exc:
+    except Exception:
         log.exception("VIDEO FAILED user=%s", uid)
 
         try:
@@ -308,11 +338,7 @@ async def video_handler(
 
         context.application.create_task(
             process_video(
-                message,
-                media,
-                context,
-                uid,
-                status,
+                message, media, context, uid, status
             )
         )
 
