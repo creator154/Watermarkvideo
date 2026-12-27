@@ -5,6 +5,7 @@ import tempfile
 import shutil
 import json
 import math
+import time
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
@@ -29,7 +30,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 TOKEN = os.environ["BOT_TOKEN"]
 LOCAL_API = "http://127.0.0.1:8081"
 
-FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"
+FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf"
 
 pending = {}
 busy = set()
@@ -68,7 +69,9 @@ async def receive_video(
     msg = update.message
 
     if uid in busy:
-        await msg.reply_text("⏳ Please wait, processing chal rahi hai.")
+        await msg.reply_text(
+            "⏳ Please wait, processing chal rahi hai."
+        )
         return
 
     media = msg.video or msg.document
@@ -121,11 +124,10 @@ def curved_line(draw, x1, x2, y, rise, thickness, color):
     top = []
     bottom = []
 
-    steps = 100
-
-    for i in range(steps + 1):
-        t = i / steps
+    for i in range(101):
+        t = i / 100
         x = x1 + (x2 - x1) * t
+
         curve_y = y - rise * math.sin(math.pi * t)
         taper = math.sin(math.pi * t) ** 0.8
         half = thickness * taper / 2
@@ -139,61 +141,75 @@ def curved_line(draw, x1, x2, y, rise, thickness, color):
 def create_watermark(text, width, height, output_path):
     scale = 3
     base = min(width, height)
-    size = max(10, int(base * 0.022))
+
+    # Small but readable watermark.
+    size = max(10, int(base * 0.028))
+    max_width = width * 0.25
+
+    font_path = FONT
+
+    if not os.path.exists(font_path):
+        font_path = (
+            "/usr/share/fonts/truetype/dejavu/"
+            "DejaVuSerif.ttf"
+        )
 
     while True:
-        font = ImageFont.truetype(FONT, size * scale)
+        font = ImageFont.truetype(font_path, size * scale)
         bbox = font.getbbox(text)
 
         tw = bbox[2] - bbox[0]
         th = bbox[3] - bbox[1]
 
-        if tw <= width * 0.23 * scale or size <= 8:
+        if tw <= max_width * scale or size <= 8:
             break
 
         size -= 1
 
-    pad = 3 * scale
+    pad = max(2, int(size * 0.12)) * scale
     line_h = max(3, int(size * 0.25)) * scale
 
     w = tw + pad * 2
     h = th + pad * 2 + line_h
 
-    # Completely transparent background.
     image = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(image)
 
     x = pad - bbox[0]
     y = pad - bbox[1]
 
-    # Subtle shadow for readability.
-    draw.text(
+    # Very subtle shadow, no background box.
+    shadow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(shadow)
+
+    sd.text(
         (x + scale // 2, y + scale // 2),
         text,
         font=font,
-        fill=(35, 27, 15, 85)
+        fill=(35, 25, 12, 100)
     )
 
-    # Metallic gold text mask.
+    image = Image.alpha_composite(image, shadow)
+
+    # Text mask for champagne gold gradient.
     mask = Image.new("L", (w, h), 0)
 
     ImageDraw.Draw(mask).text(
         (x, y),
         text,
         font=font,
-        fill=175
+        fill=220
     )
 
-    gold = Image.new("RGBA", (w, h))
+    gold = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     gd = ImageDraw.Draw(gold)
 
-    # Soft golden gradient.
+    # Light gold, not dark bronze.
     for yy in range(h):
         t = min(1, max(0, (yy - pad) / max(1, th)))
 
-        r = int(255 - 55 * t)
-        g = int(224 - 75 * t)
-        b = int(145 - 85 * t)
+        r = int(255 - 15 * t)
+        g = int(240 - 30 * t)
+        b = int(190 - 35 * t)
 
         gd.line(
             (0, yy, w, yy),
@@ -205,15 +221,15 @@ def create_watermark(text, width, height, output_path):
 
     draw = ImageDraw.Draw(image)
 
-    # Thin golden curved underline.
+    # Thin curved golden underline.
     curved_line(
         draw,
-        w * 0.12,
-        w * 0.88,
+        w * 0.08,
+        w * 0.92,
         pad + th + line_h * 0.65,
         line_h * 0.25,
-        max(1, size * 0.05) * scale,
-        (225, 180, 80, 125)
+        max(1, size * 0.045) * scale,
+        (255, 220, 145, 175)
     )
 
     image.resize(
@@ -253,6 +269,7 @@ async def receive_text(
 
     temp_dir = tempfile.mkdtemp(prefix="watermark_")
     status = None
+    started = time.monotonic()
 
     try:
         status = await msg.reply_text(
@@ -281,8 +298,8 @@ async def receive_text(
             )
 
             margin = max(
-                10,
-                int(min(width, height) * 0.025)
+                8,
+                int(min(width, height) * 0.018)
             )
 
             overlay_filter = (
@@ -297,15 +314,16 @@ async def receive_text(
                 "-y",
                 "-i", str(source),
                 "-i", str(watermark),
+                "-filter_complex_threads", "1",
                 "-filter_complex", overlay_filter,
                 "-map", "[v]",
                 "-map", "0:a?",
                 "-c:v", "libx264",
                 "-preset", "ultrafast",
-                "-crf", "23",
+                "-threads", "2",
+                "-crf", "26",
                 "-pix_fmt", "yuv420p",
-                "-c:a", "aac",
-                "-b:a", "128k",
+                "-c:a", "copy",
                 "-movflags", "+faststart",
                 str(output)
             )
@@ -346,6 +364,11 @@ async def receive_text(
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
         busy.discard(uid)
+
+        logging.info(
+            "Total job time: %.1f seconds",
+            time.monotonic() - started
+        )
 
 
 def main():
