@@ -29,10 +29,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 TOKEN = os.environ["BOT_TOKEN"]
 LOCAL_API = "http://127.0.0.1:8081"
 
-FONT = (
-    "/usr/share/fonts/truetype/dejavu/"
-    "DejaVuSans-BoldOblique.ttf"
-)
+FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"
 
 pending = {}
 busy = set()
@@ -45,7 +42,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "1. Send your video.\n"
         "2. Send your watermark text.\n"
         "3. Get your watermarked video.\n\n"
-        "✨ Bold text with black & yellow curved underline.\n\n"
+        "✨ Golden transparent watermark\n\n"
         "Use /cancel to cancel."
     )
 
@@ -60,7 +57,6 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     pending.pop(uid, None)
-
     await update.message.reply_text("❌ Cancelled.")
 
 
@@ -72,9 +68,7 @@ async def receive_video(
     msg = update.message
 
     if uid in busy:
-        await msg.reply_text(
-            "⏳ Please wait, video processing chal rahi hai."
-        )
+        await msg.reply_text("⏳ Please wait, processing chal rahi hai.")
         return
 
     media = msg.video or msg.document
@@ -87,7 +81,7 @@ async def receive_video(
     await msg.reply_text(
         "✅ Video received!\n\n"
         "✍️ Ab watermark ka text bhejo.\n\n"
-        "Example: SUMIT STUDY"
+        "Example: Sumit Study"
     )
 
 
@@ -131,13 +125,9 @@ def curved_line(draw, x1, x2, y, rise, thickness, color):
 
     for i in range(steps + 1):
         t = i / steps
-
         x = x1 + (x2 - x1) * t
-
         curve_y = y - rise * math.sin(math.pi * t)
-
         taper = math.sin(math.pi * t) ** 0.8
-
         half = thickness * taper / 2
 
         top.append((x, curve_y - half))
@@ -147,108 +137,92 @@ def curved_line(draw, x1, x2, y, rise, thickness, color):
 
 
 def create_watermark(text, width, height, output_path):
+    scale = 3
     base = min(width, height)
-
-    font_size = max(16, int(base * 0.045))
-    max_width = max(40, int(width * 0.65))
-
-    font_path = FONT
-
-    if not os.path.exists(font_path):
-        font_path = (
-            "/usr/share/fonts/truetype/dejavu/"
-            "DejaVuSans-Bold.ttf"
-        )
+    size = max(10, int(base * 0.022))
 
     while True:
-        font = ImageFont.truetype(font_path, font_size)
-
+        font = ImageFont.truetype(FONT, size * scale)
         bbox = font.getbbox(text)
 
-        text_width = bbox[2] - bbox[0]
-        text_height = bbox[3] - bbox[1]
+        tw = bbox[2] - bbox[0]
+        th = bbox[3] - bbox[1]
 
-        padding = max(5, int(font_size * 0.22))
-
-        if (
-            text_width + padding * 2 <= max_width
-            or font_size <= 8
-        ):
+        if tw <= width * 0.23 * scale or size <= 8:
             break
 
-        font_size -= 1
+        size -= 1
 
-    line_area = max(12, int(font_size * 0.42))
+    pad = 3 * scale
+    line_h = max(3, int(size * 0.25)) * scale
 
-    logo_width = text_width + padding * 2
-    logo_height = (
-        text_height + padding * 2 + line_area
+    w = tw + pad * 2
+    h = th + pad * 2 + line_h
+
+    # Completely transparent background.
+    image = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+
+    x = pad - bbox[0]
+    y = pad - bbox[1]
+
+    # Subtle shadow for readability.
+    draw.text(
+        (x + scale // 2, y + scale // 2),
+        text,
+        font=font,
+        fill=(35, 27, 15, 85)
     )
 
-    # Supersampling for smooth text and curved lines.
-    scale = 3
+    # Metallic gold text mask.
+    mask = Image.new("L", (w, h), 0)
 
-    image = Image.new(
-        "RGB",
-        (logo_width * scale, logo_height * scale),
-        "white"
+    ImageDraw.Draw(mask).text(
+        (x, y),
+        text,
+        font=font,
+        fill=175
     )
+
+    gold = Image.new("RGBA", (w, h))
+    gd = ImageDraw.Draw(gold)
+
+    # Soft golden gradient.
+    for yy in range(h):
+        t = min(1, max(0, (yy - pad) / max(1, th)))
+
+        r = int(255 - 55 * t)
+        g = int(224 - 75 * t)
+        b = int(145 - 85 * t)
+
+        gd.line(
+            (0, yy, w, yy),
+            fill=(r, g, b, 255)
+        )
+
+    gold.putalpha(mask)
+    image = Image.alpha_composite(image, gold)
 
     draw = ImageDraw.Draw(image)
 
-    high_font = ImageFont.truetype(
-        font_path,
-        font_size * scale
-    )
-
-    high_bbox = draw.textbbox(
-        (0, 0),
-        text,
-        font=high_font
-    )
-
-    x = padding * scale - high_bbox[0]
-    y = padding * scale - high_bbox[1]
-
-    draw.text(
-        (x, y),
-        text,
-        font=high_font,
-        fill="#000000"
-    )
-
-    line_y = (
-        padding + text_height + line_area * 0.55
-    ) * scale
-
-    # Black curved underline.
+    # Thin golden curved underline.
     curved_line(
         draw,
-        logo_width * 0.08 * scale,
-        logo_width * 0.92 * scale,
-        line_y,
-        line_area * 0.27 * scale,
-        max(2, font_size * 0.10) * scale,
-        "#000000"
+        w * 0.12,
+        w * 0.88,
+        pad + th + line_h * 0.65,
+        line_h * 0.25,
+        max(1, size * 0.05) * scale,
+        (225, 180, 80, 125)
     )
 
-    # Yellow curved accent below black line.
-    curved_line(
-        draw,
-        logo_width * 0.20 * scale,
-        logo_width * 0.80 * scale,
-        line_y + line_area * 0.32 * scale,
-        line_area * 0.22 * scale,
-        max(2, font_size * 0.075) * scale,
-        "#FFD000"
-    )
-
-    image = image.resize(
-        (logo_width, logo_height),
+    image.resize(
+        (
+            max(1, round(w / scale)),
+            max(1, round(h / scale))
+        ),
         Image.Resampling.LANCZOS
-    )
-
-    image.save(output_path)
+    ).save(output_path)
 
 
 async def receive_text(
@@ -314,7 +288,8 @@ async def receive_text(
             overlay_filter = (
                 f"[0:v][1:v]overlay="
                 f"x={margin}:y={margin}:"
-                f"format=auto,format=yuv420p[v]"
+                f"alpha=straight:format=auto,"
+                f"format=yuv420p[v]"
             )
 
             await run_process(
