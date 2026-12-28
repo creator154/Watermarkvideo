@@ -1,4 +1,3 @@
-
 import os
 import asyncio
 import logging
@@ -6,11 +5,13 @@ import tempfile
 import json
 import shutil
 import time
-import math
+import ipaddress
+import socket
 from pathlib import Path
 from urllib.parse import urlparse, unquote
+from urllib.request import Request, urlopen
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image
 from telegram import Update
 from telegram.ext import (
     Application,
@@ -26,17 +27,18 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(levelname)s - %(message)s"
 )
-
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 TOKEN = os.environ["BOT_TOKEN"]
-
 LOCAL_API = "http://127.0.0.1:8081"
 
 pending = {}
 busy = set()
 sem = asyncio.Semaphore(1)
+
+MAX_WATERMARK_BYTES = 10 * 1024 * 1024
+MAX_WATERMARK_WIDTH_RATIO = 0.66
 
 
 # ---------------- COMMAND RUNNER ----------------
@@ -59,9 +61,7 @@ async def run_cmd(*args):
         raise
 
     if proc.returncode != 0:
-        raise RuntimeError(
-            stderr.decode(errors="replace")[-4000:]
-        )
+        raise RuntimeError(stderr.decode(errors="replace")[-4000:])
 
     return stdout.decode(errors="replace")
 
@@ -70,14 +70,10 @@ async def run_cmd(*args):
 
 async def probe_video(path):
     result = await run_cmd(
-        "ffprobe",
-        "-v", "error",
-        "-show_streams",
-        "-show_format",
-        "-of", "json",
-        path
+        "ffprobe", "-v", "error",
+        "-show_streams", "-show_format",
+        "-of", "json", path
     )
-
     info = json.loads(result)
 
     video = next(
@@ -90,7 +86,6 @@ async def probe_video(path):
         or video.get("duration")
         or 0
     )
-
     if duration <= 0:
         raise ValueError("Video duration not found")
 
@@ -102,110 +97,93 @@ async def probe_video(path):
     return int(video["width"]), duration, has_audio
 
 
-# ---------------- GEOMETRIC WHITE WATERMARK ----------------
+# ---------------- WATERMARK IMAGE DOWNLOAD ----------------
 
-def make_watermark(name, video_width, output):
-    # The requested branding is fixed to SUMIT TRIPATHI.
-    name = "SUMIT TRIPATHI"
+def validate_public_url(url):
+    parsed = urlparse(url)
 
-    font_paths = [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-    ]
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("Valid http/https image URL bhejo.")
 
-    font_path = next((p for p in font_paths if os.path.exists(p)), None)
-    if not font_path:
-        raise RuntimeError("Font missing. Install fonts-dejavu-core in Docker.")
+    # Avoid localhost/private-network URLs.
+    try:
+        addresses = socket.getaddrinfo(parsed.hostname, None)
+        for item in addresses:
+            ip = ipaddress.ip_address(item[4][0])
+            if not ip.is_global:
+                raise ValueError("Private/local URL allowed nahi hai.")
+    except socket.gaierror:
+        raise ValueError("Image URL ka domain resolve nahi hua.")
 
-    scale = 3
-    # Compact size: visible without becoming distracting.
-    font_size = max(16, int(video_width * 0.034))
-    max_width = int(video_width * 0.66)
 
-    while font_size > 10:
-        font = ImageFont.truetype(font_path, font_size * scale)
-        bbox = font.getbbox(name)
-        text_width = bbox[2] - bbox[0]
-        if text_width <= max_width * scale:
-            break
-        font_size -= 1
+def download_watermark_image(url, output_path, video_width):
+    validate_public_url(url)
 
-    pad = max(5, int(font_size * 0.12)) * scale
-    text_height = bbox[3] - bbox[1]
-    line_gap = max(3, font_size // 7) * scale
-    line_thickness = max(2, font_size // 13) * scale
-
-    canvas_width = text_width + pad * 2
-    canvas_height = text_height + pad * 2 + line_gap + line_thickness * 2
-
-    img = Image.new("RGBA", (canvas_width, canvas_height), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(img)
-
-    x = pad - bbox[0]
-    y = pad - bbox[1]
-
-    # Pure white, clean lettering: no dark outline or heavy shadow.
-    draw.text(
-        (x, y),
-        name,
-        font=font,
-        fill=(255, 255, 255, 255),
+    request = Request(
+        url,
+        headers={"User-Agent": "Mozilla/5.0 WatermarkBot/1.0"}
     )
 
-    # Minimal geometric underline inspired by the reference logo:
-    # a long straight white rule with a small angled finish.
-    line_y = pad + text_height + line_gap
-    left = pad
-    right = canvas_width - pad
-    mid = right - max(5 * scale, font_size * scale // 3)
+    with urlopen(request, timeout=30) as response:
+        content_type = (response.headers.get("Content-Type") or "").lower()
+        if not content_type.startswith("image/"):
+            raise ValueError("URL se image nahi mili. Direct image URL bhejo.")
 
-    draw.rectangle(
-        (left, line_y, mid, line_y + line_thickness - 1),
-        fill=(255, 255, 255, 255),
+        data = response.read(MAX_WATERMARK_BYTES + 1)
+
+    if not data:
+        raise ValueError("Image empty hai.")
+    if len(data) > MAX_WATERMARK_BYTES:
+        raise ValueError("Watermark image 10 MB se chhoti honi chahiye.")
+
+    with open(output_path, "wb") as f:
+        f.write(data)
+
+    try:
+        with Image.open(output_path) as source:
+            source.load()
+            image = source.convert("RGBA")
+    except Exception as exc:
+        raise ValueError("Image format supported nahi hai. PNG/JPG/WebP bhejo.") from exc
+
+    if image.width < 2 or image.height < 2:
+        raise ValueError("Watermark image ka size valid nahi hai.")
+
+    # Keep logo reasonably small while preserving its aspect ratio.
+    max_width = max(2, int(video_width * MAX_WATERMARK_WIDTH_RATIO))
+    if image.width > max_width:
+        new_height = max(2, int(image.height * max_width / image.width))
+        image = image.resize(
+            (max_width, new_height),
+            Image.Resampling.LANCZOS
+        )
+
+    # Even dimensions are safest for FFmpeg pixel formats.
+    new_w = image.width - (image.width % 2)
+    new_h = image.height - (image.height % 2)
+    image = image.resize(
+        (max(2, new_w), max(2, new_h)),
+        Image.Resampling.LANCZOS
     )
-    draw.polygon(
-        [
-            (mid - line_thickness, line_y),
-            (right, line_y),
-            (right, line_y + line_thickness * 2),
-            (right - line_thickness, line_y + line_thickness * 2),
-            (right - line_thickness, line_y + line_thickness),
-            (mid - line_thickness, line_y + line_thickness),
-        ],
-        fill=(255, 255, 255, 255),
-    )
+    image.save(output_path, "PNG", optimize=True)
 
-    final_size = (
-        max(2, img.width // scale),
-        max(2, img.height // scale),
-    )
-    img = img.resize(final_size, Image.Resampling.LANCZOS)
-
-    if img.width % 2:
-        img = img.crop((0, 0, img.width - 1, img.height))
-    if img.height % 2:
-        img = img.crop((0, 0, img.width, img.height - 1))
-
-    img.save(output)
+    return image.width, image.height
 
 
 # ---------------- START ----------------
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "✨ Watermark Bot Ready!\n\n"
-        "📥 Video bhejo.\n"
-        "✍️ Phir watermark ka naam bhejo."
+        "✨ Image Watermark Bot Ready!\n\n"
+        "📥 Pehle video bhejo.\n"
+        "🖼️ Phir watermark image ka direct URL bhejo.\n\n"
+        "PNG transparent logo best rahega."
     )
 
 
 # ---------------- VIDEO RECEIVER ----------------
 
-async def video_handler(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
+async def video_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     key = (msg.chat_id, update.effective_user.id)
 
@@ -216,7 +194,6 @@ async def video_handler(
         return
 
     media = msg.video or msg.document
-
     if not media:
         return
 
@@ -227,39 +204,35 @@ async def video_handler(
                 (".mp4", ".mkv", ".mov", ".webm", ".avi")
             )
         )
-
         if not valid:
             await msg.reply_text("❌ Please video file bhejo.")
             return
 
     pending[key] = media.file_id
-
     await msg.reply_text(
         "✅ Video received!\n\n"
-        "✍️ Ab watermark ka naam bhejo."
+        "🖼️ Ab watermark image ka direct URL bhejo.\n"
+        "Example: https://example.com/logo.png"
     )
 
 
-# ---------------- NAME RECEIVER ----------------
+# ---------------- IMAGE URL RECEIVER ----------------
 
-async def name_handler(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
+async def image_url_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     key = (msg.chat_id, update.effective_user.id)
 
     if key not in pending or key in busy:
         return
 
-    name = (msg.text or "").strip()
-
-    if not name:
+    url = (msg.text or "").strip()
+    if not url.lower().startswith(("http://", "https://")):
+        await msg.reply_text(
+            "❌ Direct image URL bhejo (http:// ya https:// se start hona chahiye)."
+        )
         return
 
-    name = name[:50]
     file_id = pending.pop(key)
-
     busy.add(key)
 
     context.application.create_task(
@@ -268,14 +241,14 @@ async def name_handler(
             msg.chat_id,
             key,
             file_id,
-            name
+            url
         )
     )
 
 
 # ---------------- PROCESS VIDEO ----------------
 
-async def process_video(bot, chat_id, key, file_id, name):
+async def process_video(bot, chat_id, key, file_id, image_url):
     status = None
     temp_dir = None
 
@@ -286,98 +259,55 @@ async def process_video(bot, chat_id, key, file_id, name):
         )
 
         async with sem:
+            temp_dir = tempfile.mkdtemp(prefix="watermark_")
 
-            temp_dir = tempfile.mkdtemp(
-                prefix="watermark_"
-            )
+            input_path = os.path.join(temp_dir, "input.mp4")
+            output_path = os.path.join(temp_dir, "output.mp4")
+            watermark_path = os.path.join(temp_dir, "watermark.png")
+            raw_watermark_path = os.path.join(temp_dir, "watermark_download")
 
-            input_path = os.path.join(
-                temp_dir, "input.mp4"
-            )
+            await status.edit_text("📥 Video download ho rahi hai...")
 
-            output_path = os.path.join(
-                temp_dir, "output.mp4"
-            )
-
-            watermark_path = os.path.join(
-                temp_dir, "watermark.png"
-            )
-
-            await status.edit_text(
-                "📥 Video load ho rahi hai..."
-            )
-
-            logging.info(
-                "GET FILE user=%s",
-                key[1]
-            )
-
+            logging.info("GET FILE user=%s", key[1])
             tg_file = await bot.get_file(file_id)
-
             file_path = tg_file.file_path
 
             if file_path and file_path.startswith("file://"):
-                file_path = unquote(
-                    urlparse(file_path).path
-                )
+                file_path = unquote(urlparse(file_path).path)
 
             if file_path and os.path.isfile(file_path):
                 input_path = file_path
                 logging.info("Using local video file")
-
             else:
-                await tg_file.download_to_drive(
-                    custom_path=input_path
-                )
+                await tg_file.download_to_drive(custom_path=input_path)
 
-            original_size = os.path.getsize(
-                input_path
-            )
-
+            original_size = os.path.getsize(input_path)
             logging.info(
                 "DOWNLOAD COMPLETE size=%.1f MB",
                 original_size / 1024**2
             )
 
-            width, duration, has_audio = await probe_video(
-                input_path
+            width, duration, has_audio = await probe_video(input_path)
+
+            await status.edit_text("🖼️ Watermark image download ho rahi hai...")
+            wm_width, wm_height = await asyncio.to_thread(
+                download_watermark_image,
+                image_url,
+                watermark_path,
+                width
             )
 
-            logging.info(
-                "QUALITY MODE=CRF 17, PRESET=veryfast; original resolution and frame timing retained"
-            )
+            margin = max(8, int(width * 0.015))
+            bar_height = ((wm_height + margin * 2 + 1) // 2) * 2
 
-            # Generate watermark
-            await asyncio.to_thread(
-                make_watermark,
-                name,
-                width,
-                watermark_path
-            )
-
-            with Image.open(watermark_path) as wm:
-                wm_width, wm_height = wm.size
-
-            margin = max(
-                8,
-                int(width * 0.015)
-            )
-
-            # Separate black strip height
-            bar_height = (
-                (wm_height + margin * 2 + 1) // 2
-            ) * 2
-
-            # Original video remains below the strip.
-            # Watermark never covers the original lecture.
+            # Original video frame is kept at its original resolution.
+            # A black band is added above it so the logo never covers content.
             filter_complex = (
-                f"[0:v]"
-                f"pad=ceil(iw/2)*2:"
+                f"[0:v]pad=ceil(iw/2)*2:"
                 f"ceil(ih/2)*2+{bar_height}:"
                 f"0:{bar_height}:black[base];"
-                f"[base][1:v]"
-                f"overlay={margin}:{margin}"
-                f"[v]"
+                f"[1:v]format=rgba[logo];"
+                f"[base][logo]overlay={margin}:{margin}:format=auto[v]"
             )
 
             cmd = [
@@ -385,60 +315,41 @@ async def process_video(bot, chat_id, key, file_id, name):
                 "-hide_banner",
                 "-loglevel", "error",
                 "-y",
-
                 "-i", input_path,
                 "-i", watermark_path,
-
                 "-filter_complex_threads", "2",
                 "-filter_complex", filter_complex,
-
                 "-map", "[v]",
                 "-map", "0:a:0?",
-
                 "-c:v", "libx264",
-                # Faster quality-based encoding for Heroku.
-                # CRF 17 balances visual quality, speed, and file size.
                 "-preset", "veryfast",
                 "-crf", "17",
-                "-threads", "0",
+                "-threads", "2",
                 "-pix_fmt", "yuv420p",
                 "-fps_mode", "passthrough",
                 "-map_metadata", "0",
             ]
 
             if has_audio:
-                # High-quality AAC audio; video quality is controlled separately by CRF.
-                cmd += [
-                    "-c:a", "aac",
-                    "-b:a", "192k"
-                ]
+                cmd += ["-c:a", "aac", "-b:a", "192k"]
             else:
                 cmd += ["-an"]
 
-            cmd += [
-                "-movflags", "+faststart",
-                output_path
-            ]
+            cmd += ["-movflags", "+faststart", output_path]
 
             await status.edit_text(
-                "⚡ Fast processing started...\n\n"
-                "👑 Royal Gold Watermark\n"
-                "🎬 Original lecture content protected."
+                "⚡ Video processing started...\n\n"
+                "🖼️ Image watermark added\n"
+                "🎬 Original video resolution retained\n"
+                "✨ High-quality encoding"
             )
 
-            logging.info(
-                "FFMPEG START user=%s",
-                key[1]
-            )
-
+            logging.info("FFMPEG START user=%s", key[1])
             start_time = time.monotonic()
 
             await run_cmd(*cmd)
 
-            output_size = os.path.getsize(
-                output_path
-            )
-
+            output_size = os.path.getsize(output_path)
             logging.info(
                 "FFMPEG COMPLETE size=%.1f MB time=%.1fs",
                 output_size / 1024**2,
@@ -446,15 +357,10 @@ async def process_video(bot, chat_id, key, file_id, name):
             )
 
             await status.edit_text(
-                "📤 Video ready!\n"
-                "Telegram par upload ho rahi hai..."
+                "📤 Video ready!\nTelegram par upload ho rahi hai..."
             )
 
-            logging.info(
-                "UPLOAD START user=%s",
-                key[1]
-            )
-
+            logging.info("UPLOAD START user=%s", key[1])
             await bot.send_video(
                 chat_id=chat_id,
                 video=Path(output_path).as_uri(),
@@ -464,11 +370,7 @@ async def process_video(bot, chat_id, key, file_id, name):
                 connect_timeout=60,
                 pool_timeout=60
             )
-
-            logging.info(
-                "UPLOAD COMPLETE user=%s",
-                key[1]
-            )
+            logging.info("UPLOAD COMPLETE user=%s", key[1])
 
             await status.edit_text(
                 "✅ Watermark successfully added!\n\n"
@@ -476,31 +378,21 @@ async def process_video(bot, chat_id, key, file_id, name):
                 f"📤 Output: {output_size / 1024**2:.1f} MB"
             )
 
-    except Exception:
+    except Exception as exc:
         logging.exception("VIDEO FAILED")
-
         try:
+            message = f"❌ Processing failed.\n{str(exc)[:700]}"
             if status:
-                await status.edit_text(
-                    "❌ Video processing failed.\n"
-                    "Please try again."
-                )
+                await status.edit_text(message)
             else:
-                await bot.send_message(
-                    chat_id,
-                    "❌ Video processing failed."
-                )
+                await bot.send_message(chat_id, message)
         except Exception:
             pass
 
     finally:
         busy.discard(key)
-
         if temp_dir:
-            shutil.rmtree(
-                temp_dir,
-                ignore_errors=True
-            )
+            shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 # ---------------- BOT START ----------------
@@ -517,29 +409,16 @@ def main():
         .build()
     )
 
+    app.add_handler(CommandHandler("start", start))
     app.add_handler(
-        CommandHandler("start", start)
+        MessageHandler(filters.VIDEO | filters.Document.ALL, video_handler)
     )
-
     app.add_handler(
-        MessageHandler(
-            filters.VIDEO | filters.Document.ALL,
-            video_handler
-        )
-    )
-
-    app.add_handler(
-        MessageHandler(
-            filters.TEXT & ~filters.COMMAND,
-            name_handler
-        )
+        MessageHandler(filters.TEXT & ~filters.COMMAND, image_url_handler)
     )
 
     logging.info("BOT STARTED")
-
-    app.run_polling(
-        drop_pending_updates=True
-    )
+    app.run_polling(drop_pending_updates=True)
 
 
 if __name__ == "__main__":
