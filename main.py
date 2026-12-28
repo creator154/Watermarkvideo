@@ -344,7 +344,7 @@ async def process_video(bot, chat_id, key, file_id, name):
             )
 
             logging.info(
-                "QUALITY MODE=CRF 14; original resolution and frame timing retained"
+                "QUALITY MODE=CRF 17, PRESET=veryfast; original resolution and frame timing retained"
             )
 
             # Generate watermark
@@ -396,11 +396,11 @@ async def process_video(bot, chat_id, key, file_id, name):
                 "-map", "0:a:0?",
 
                 "-c:v", "libx264",
-                # CRF mode avoids the old low fixed-bitrate compression.
-                # CRF 14 is a high-quality setting; output size may increase.
-                "-preset", "slow",
-                "-crf", "14",
-                "-threads", "2",
+                # Faster quality-based encoding for Heroku.
+                # CRF 17 balances visual quality, speed, and file size.
+                "-preset", "veryfast",
+                "-crf", "17",
+                "-threads", "0",
                 "-pix_fmt", "yuv420p",
                 "-fps_mode", "passthrough",
                 "-map_metadata", "0",
