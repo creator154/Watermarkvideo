@@ -102,179 +102,88 @@ async def probe_video(path):
     return int(video["width"]), duration, has_audio
 
 
-# ---------------- ROYAL GOLD WATERMARK ----------------
+# ---------------- GEOMETRIC WHITE WATERMARK ----------------
 
 def make_watermark(name, video_width, output):
-    name = name.strip()[:50]
+    # The requested branding is fixed to SUMIT TRIPATHI.
+    name = "SUMIT TRIPATHI"
 
     font_paths = [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSerif-BoldItalic.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
-        "/usr/share/fonts/truetype/liberation2/LiberationSerif-BoldItalic.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf"
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     ]
 
-    font_path = next(
-        (p for p in font_paths if os.path.exists(p)),
-        None
-    )
-
+    font_path = next((p for p in font_paths if os.path.exists(p)), None)
     if not font_path:
-        raise RuntimeError(
-            "Font missing. Install fonts-dejavu-core in Docker."
-        )
+        raise RuntimeError("Font missing. Install fonts-dejavu-core in Docker.")
 
-    scale = 2
-    font_size = max(24, int(video_width * 0.052))
+    scale = 3
+    # Compact size: visible without becoming distracting.
+    font_size = max(16, int(video_width * 0.034))
+    max_width = int(video_width * 0.66)
 
-    max_width = int(video_width * 0.68)
-
-    while font_size > 12:
-        font = ImageFont.truetype(
-            font_path,
-            font_size * scale
-        )
-
-        bbox = font.getbbox(name, stroke_width=2 * scale)
+    while font_size > 10:
+        font = ImageFont.truetype(font_path, font_size * scale)
+        bbox = font.getbbox(name)
         text_width = bbox[2] - bbox[0]
-
         if text_width <= max_width * scale:
             break
+        font_size -= 1
 
-        font_size -= 2
-
-    pad = max(8, int(font_size * 0.22))
-    pad *= scale
-
+    pad = max(5, int(font_size * 0.12)) * scale
     text_height = bbox[3] - bbox[1]
+    line_gap = max(3, font_size // 7) * scale
+    line_thickness = max(2, font_size // 13) * scale
 
     canvas_width = text_width + pad * 2
-    canvas_height = text_height + pad * 2 + font_size * scale // 3
+    canvas_height = text_height + pad * 2 + line_gap + line_thickness * 2
 
-    img = Image.new(
-        "RGBA",
-        (canvas_width, canvas_height),
-        (0, 0, 0, 0)
-    )
-
+    img = Image.new("RGBA", (canvas_width, canvas_height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
 
     x = pad - bbox[0]
     y = pad - bbox[1]
 
-    # Deep 3D shadow
+    # Pure white, clean lettering: no dark outline or heavy shadow.
     draw.text(
-        (x + 5 * scale, y + 6 * scale),
-        name,
-        font=font,
-        fill=(35, 20, 0, 220),
-        stroke_width=4 * scale,
-        stroke_fill=(35, 20, 0, 230)
-    )
-
-    # Text mask
-    mask = Image.new("L", img.size, 0)
-    mask_draw = ImageDraw.Draw(mask)
-
-    mask_draw.text(
         (x, y),
         name,
         font=font,
-        fill=255,
-        stroke_width=2 * scale,
-        stroke_fill=255
+        fill=(255, 255, 255, 255),
     )
 
-    # Metallic gold gradient
-    gradient = Image.new("RGBA", img.size, (0, 0, 0, 0))
-    gd = ImageDraw.Draw(gradient)
+    # Minimal geometric underline inspired by the reference logo:
+    # a long straight white rule with a small angled finish.
+    line_y = pad + text_height + line_gap
+    left = pad
+    right = canvas_width - pad
+    mid = right - max(5 * scale, font_size * scale // 3)
 
-    gold_colors = [
-        (255, 245, 160),
-        (255, 205, 45),
-        (190, 125, 5),
-        (255, 225, 95),
-        (255, 250, 190)
-    ]
-
-    for py in range(img.height):
-        ratio = py / max(1, img.height - 1)
-        index = min(
-            len(gold_colors) - 2,
-            int(ratio * (len(gold_colors) - 1))
-        )
-
-        local = ratio * (len(gold_colors) - 1) - index
-
-        c1 = gold_colors[index]
-        c2 = gold_colors[index + 1]
-
-        color = tuple(
-            int(c1[i] * (1 - local) + c2[i] * local)
-            for i in range(3)
-        )
-
-        gd.line(
-            (0, py, img.width, py),
-            fill=(*color, 255)
-        )
-
-    img.alpha_composite(
-        Image.composite(
-            gradient,
-            Image.new("RGBA", img.size, (0, 0, 0, 0)),
-            mask
-        )
+    draw.rectangle(
+        (left, line_y, mid, line_y + line_thickness - 1),
+        fill=(255, 255, 255, 255),
     )
-
-    # Curved royal underline
-    draw = ImageDraw.Draw(img)
-
-    line_y = pad + text_height + 4 * scale
-
-    points = []
-    for i in range(61):
-        t = i / 60
-        px = pad + (canvas_width - pad * 2) * t
-        py = (
-            line_y
-            + math.sin(t * math.pi) * font_size * scale * 0.12
-        )
-        points.append((int(px), int(py)))
-
-    draw.line(
-        points,
-        fill=(255, 205, 55, 255),
-        width=max(3, font_size // 5),
-        joint="curve"
-    )
-
-    # Small gold highlight
-    draw.line(
+    draw.polygon(
         [
-            (points[0][0], points[0][1] - 2 * scale),
-            (points[len(points) // 2][0],
-             points[len(points) // 2][1] - 2 * scale)
+            (mid - line_thickness, line_y),
+            (right, line_y),
+            (right, line_y + line_thickness * 2),
+            (right - line_thickness, line_y + line_thickness * 2),
+            (right - line_thickness, line_y + line_thickness),
+            (mid - line_thickness, line_y + line_thickness),
         ],
-        fill=(255, 245, 170, 220),
-        width=max(1, scale)
+        fill=(255, 255, 255, 255),
     )
 
-    # Resize for smooth anti-aliasing
     final_size = (
         max(2, img.width // scale),
-        max(2, img.height // scale)
+        max(2, img.height // scale),
     )
+    img = img.resize(final_size, Image.Resampling.LANCZOS)
 
-    img = img.resize(
-        final_size,
-        Image.Resampling.LANCZOS
-    )
-
-    # Even dimensions for video encoding
     if img.width % 2:
         img = img.crop((0, 0, img.width - 1, img.height))
-
     if img.height % 2:
         img = img.crop((0, 0, img.width, img.height - 1))
 
@@ -434,27 +343,8 @@ async def process_video(bot, chat_id, key, file_id, name):
                 input_path
             )
 
-            # Approximately original file size
-            target_bytes = int(
-                original_size * 0.98
-            )
-
-            # Reserve space for audio and MP4 overhead
-            audio_bitrate = 96000 if has_audio else 0
-
-            total_bitrate = int(
-                target_bytes * 8 / duration
-            )
-
-            video_bitrate = max(
-                10000,
-                int(total_bitrate * 0.985) - audio_bitrate
-            )
-
             logging.info(
-                "TARGET SIZE=%.1f MB VIDEO BITRATE=%d",
-                target_bytes / 1024**2,
-                video_bitrate
+                "QUALITY MODE=CRF 14; original resolution and frame timing retained"
             )
 
             # Generate watermark
@@ -506,19 +396,21 @@ async def process_video(bot, chat_id, key, file_id, name):
                 "-map", "0:a:0?",
 
                 "-c:v", "libx264",
-                "-preset", "ultrafast",
+                # CRF mode avoids the old low fixed-bitrate compression.
+                # CRF 14 is a high-quality setting; output size may increase.
+                "-preset", "slow",
+                "-crf", "14",
                 "-threads", "2",
                 "-pix_fmt", "yuv420p",
-
-                "-b:v", str(video_bitrate),
-                "-maxrate", str(int(video_bitrate * 1.15)),
-                "-bufsize", str(video_bitrate * 2),
+                "-fps_mode", "passthrough",
+                "-map_metadata", "0",
             ]
 
             if has_audio:
+                # High-quality AAC audio; video quality is controlled separately by CRF.
                 cmd += [
                     "-c:a", "aac",
-                    "-b:a", str(audio_bitrate)
+                    "-b:a", "192k"
                 ]
             else:
                 cmd += ["-an"]
