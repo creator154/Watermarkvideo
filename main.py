@@ -53,14 +53,24 @@ async def render(src, dst):
     w, h = stream["width"], stream["height"]
     rotation = next((s["rotation"] for s in stream.get("side_data_list", [])
                      if "rotation" in s), stream.get("tags", {}).get("rotate", 0))
+    sar = stream.get("sample_aspect_ratio") or "1:1"
+    a, b = map(int, sar.split(":")) if ":" in sar else (1, 1)
+    if a <= 0 or b <= 0:
+        a = b = 1
     if int(float(rotation)) % 180 == 90:
         w, h = h, w
+        a, b = b, a
+    # Preserve the displayed shape even in players that ignore pixel aspect ratio.
+    w = max(2, round(w * a / b / 2) * 2)
+    h = max(2, round(h / 2) * 2)
+    if max(w, h) > 16384 or w * h > 67108864:
+        raise ValueError("Invalid display size")
     size = max(2, round(min(w * WIDTH_RATIO, h * 0.65, 968) / 2) * 2)
     x, y = (max(2, round(n * MARGIN / 2) * 2) for n in (w, h))
     logo = dst.parent / "logo.png"
     logo.write_bytes(base64.b64decode(LOGO))
     graph = (
-        f"[0:{stream['index']}]pad=ceil(iw/2)*2:ceil(ih/2)*2[base];"
+        f"[0:{stream['index']}]scale={w}:{h}:flags=lanczos,setsar=1[base];"
         f"[1:v]format=rgba,scale={size}:-2:flags=lanczos,format=rgba,"
         f"colorchannelmixer=aa={OPACITY}[mark];"
         f"[base][mark]overlay=x={x}:y={y}:eof_action=repeat:repeatlast=1[v]"
@@ -70,11 +80,17 @@ async def render(src, dst):
         "-threads", "2", "-i", src, "-i", logo,
         "-filter_complex_threads", "2", "-filter_complex", graph,
         "-map", "[v]", "-map", "0:a:0?", "-c:v", "libx264",
-        "-preset", "superfast", "-crf", "21", "-threads", "2",
+        "-preset", "superfast", "-crf", "17", "-threads", "2",
         "-pix_fmt", "yuv420p", "-fps_mode", "passthrough",
         "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", dst
     )
 
+
+    result = json.loads(await run("ffprobe", "-v", "error", "-select_streams", "v:0",
+                                  "-show_entries", "stream=width,height", "-of", "json", dst))["streams"][0]
+    if (result["width"], result["height"]) != (w, h):
+        raise RuntimeError("Unexpected output resolution")
+    return result["width"], result["height"]
 
 async def start(update, context):
     await update.effective_message.reply_text(
@@ -105,15 +121,16 @@ async def process(bot, msg, file_id, status):
                     src = await media.download_to_drive(custom_path=root / "input.mp4")
                 dst = root / "output.mp4"
                 await edit(status, "🎬 Watermark lag raha hai…")
-                await render(src, dst)
+                width, height = await render(src, dst)
                 await edit(status, "📤 Video upload ho rahi hai…")
                 await bot.send_video(
                     chat_id=msg.chat_id, video=dst.as_uri(), supports_streaming=True,
+                    width=width, height=height,
                     message_thread_id=msg.message_thread_id if msg.is_topic_message else None,
                     read_timeout=1800, write_timeout=1800,
                     connect_timeout=60, pool_timeout=60
                 )
-                await edit(status, f"✅ Done • {dst.stat().st_size / 1048576:.1f} MB")
+                await edit(status, f"✅ Done • {min(width,height)}p • {dst.stat().st_size / 1048576:.1f} MB")
     except Exception:
         logging.exception("Video processing failed")
         await edit(status, "❌ Video process ya upload nahi ho payi. Bot logs check karein.")
