@@ -38,7 +38,7 @@ busy = set()
 sem = asyncio.Semaphore(1)
 
 MAX_WATERMARK_BYTES = 10 * 1024 * 1024
-MAX_WATERMARK_WIDTH_RATIO = 0.66
+MAX_WATERMARK_WIDTH_RATIO = 0.24
 
 
 # ---------------- COMMAND RUNNER ----------------
@@ -297,17 +297,15 @@ async def process_video(bot, chat_id, key, file_id, image_url):
                 width
             )
 
-            margin = max(8, int(width * 0.015))
-            bar_height = ((wm_height + margin * 2 + 1) // 2) * 2
+            margin = max(8, int(width * 0.02))
 
-            # Original video frame is kept at its original resolution.
-            # A black band is added above it so the logo never covers content.
+            # Small image watermark directly inside the original video frame.
+            # No extra black strip or added canvas.
             filter_complex = (
-                f"[0:v]pad=ceil(iw/2)*2:"
-                f"ceil(ih/2)*2+{bar_height}:"
-                f"0:{bar_height}:black[base];"
+                f"[0:v]format=yuv420p[base];"
                 f"[1:v]format=rgba[logo];"
-                f"[base][logo]overlay={margin}:{margin}:format=auto[v]"
+                f"[base][logo]overlay=W-w-{margin}:{margin}:"
+                f"format=auto[v]"
             )
 
             cmd = [
@@ -339,7 +337,7 @@ async def process_video(bot, chat_id, key, file_id, image_url):
 
             await status.edit_text(
                 "⚡ Video processing started...\n\n"
-                "🖼️ Image watermark added\n"
+                "🖼️ Small watermark video ke andar added\n"
                 "🎬 Original video resolution retained\n"
                 "✨ High-quality encoding"
             )
