@@ -3,6 +3,8 @@ Run the local Telegram Bot API server with --local and shared file paths.
 Set BOT_TOKEN and run python main.py.
 """
 import asyncio
+import inspect
+from telegram.error import BadRequest
 import base64
 import json
 import logging
@@ -11,6 +13,7 @@ import tempfile
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
+from telegram import InputFile
 from telegram.ext import Application, CommandHandler, MessageHandler, filters
 
 LOCAL_API = os.getenv("LOCAL_API", "http://127.0.0.1:8081").rstrip("/")
@@ -42,10 +45,15 @@ async def run(*args):
     return out
 
 
+class SizeLimitError(Exception):
+    pass
+
+
 async def render(src, dst):
+    src = Path(src)
     info = json.loads(await run(
         "ffprobe", "-v", "error", "-select_streams", "V:0",
-        "-show_streams", "-of", "json", src
+        "-show_streams", "-show_format", "-of", "json", src
     ))
     if not info.get("streams"):
         raise ValueError("Missing video stream")
@@ -75,22 +83,88 @@ async def render(src, dst):
         f"colorchannelmixer=aa={OPACITY}[mark];"
         f"[base][mark]overlay=x={x}:y={y}:eof_action=repeat:repeatlast=1[v]"
     )
-    await run(
+    duration = float(info["format"].get("duration") or stream.get("duration") or 0)
+    if duration <= 0:
+        raise ValueError("Unknown input duration")
+    original = src.stat().st_size
+    # Reserve space for MP4 metadata and packet tables. Never truncate the video.
+    limit = original * 115 // 100
+    budget = int(limit * 8 * 0.97 / duration)
+    audio = json.loads(await run(
+        "ffprobe", "-v", "error", "-select_streams", "a:0",
+        "-show_entries", "stream=codec_name,bit_rate,channels", "-of", "json", src
+    )).get("streams", [])
+    track = audio[0] if audio else {}
+    audio_rate = 0
+    audio_args = ["-an"]
+    if audio:
+        channels = min(2, track.get("channels") or 2)
+        audio_rate = min(96000 if channels == 2 else 64000, max(24000, budget // 4))
+        rate = int(track.get("bit_rate") or 0)
+        if track.get("codec_name") == "aac" and 0 < rate <= min(192000, budget * 0.40):
+            audio_args = ["-c:a", "copy"]
+            audio_rate = rate
+        else:
+            if audio_rate < 48000:
+                channels = 1
+            audio_args = ["-c:a", "aac", "-ac", str(channels), "-b:a", str(audio_rate)]
+    video_rate = max(16000, budget - audio_rate)
+    # First pass measures scene complexity. Keep statistics isolated per job.
+    common = [
         "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
         "-threads", "2", "-i", src, "-i", logo,
         "-filter_complex_threads", "2", "-filter_complex", graph,
-        "-map", "[v]", "-map", "0:a:0?", "-c:v", "libx264",
-        "-preset", "superfast", "-crf", "17", "-threads", "2",
-        "-pix_fmt", "yuv420p", "-fps_mode", "passthrough",
-        "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", dst
-    )
+        "-map", "[v]", "-c:v", "libx264", "-preset", "fast",
+        "-threads", "2", "-pix_fmt", "yuv420p", "-fps_mode", "passthrough",
+        "-passlogfile", dst.parent / "x264stats",
+    ]
+    await run(*common, "-b:v", video_rate, "-pass", "1", "-an", "-f", "null", os.devnull)
+    for attempt in range(3):
+        logging.info("Final pass %d, video %d bps, maximum %d bytes",
+                     attempt + 1, video_rate, limit)
+        await run(*common, "-b:v", video_rate, "-pass", "2",
+                  "-map", "0:a:0?", *audio_args, "-movflags", "+faststart", dst)
+        actual = dst.stat().st_size
+        if actual <= limit:
+            break
+        excess_bps = int((actual - limit) * 8 / duration)
+        video_rate = max(16000, int((video_rate - excess_bps) * 0.95))
+    else:
+        raise SizeLimitError
 
-
-    result = json.loads(await run("ffprobe", "-v", "error", "-select_streams", "v:0",
-                                  "-show_entries", "stream=width,height", "-of", "json", dst))["streams"][0]
+    probe = json.loads(await run(
+        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=width,height:format=duration", "-of", "json", dst
+    ))
+    result = probe["streams"][0]
     if (result["width"], result["height"]) != (w, h):
         raise RuntimeError("Unexpected output resolution")
-    return result["width"], result["height"]
+    seconds = float(probe["format"]["duration"])
+    if seconds <= 0:
+        raise ValueError("Invalid output duration")
+    logging.info("Rendered %dx%d, %.2f seconds", w, h, seconds)
+    return w, h, seconds
+
+
+async def preview(dst, seconds, cover=False):
+    edge = 1280 if cover else 320
+    limit = 5000000 if cover else 200000
+    # Send JPEG bytes as a multipart attachment even in local API mode.
+    for seek in (min(12, seconds * 0.15), 0):
+        try:
+            jpg = await run(
+                "ffmpeg", "-nostdin", "-v", "error", "-ss", str(seek),
+                "-i", dst, "-map", "0:v:0", "-frames:v", "1",
+                "-vf", f"scale={edge}:{edge}:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",
+                "-c:v", "mjpeg", "-q:v", "3", "-f", "image2pipe", "pipe:1"
+            )
+            if jpg.startswith(b"\xff\xd8") and len(jpg) < limit:
+                return InputFile(jpg, filename="cover.jpg" if cover else "preview.jpg", attach=True)
+        except RuntimeError:
+            logging.warning("Frame extraction failed at %s", seek)
+    logging.warning("Preview image unavailable")
+    return None
+
 
 async def start(update, context):
     await update.effective_message.reply_text(
@@ -120,17 +194,40 @@ async def process(bot, msg, file_id, status):
                 else:
                     src = await media.download_to_drive(custom_path=root / "input.mp4")
                 dst = root / "output.mp4"
-                await edit(status, "🎬 Watermark lag raha hai…")
-                width, height = await render(src, dst)
+                await edit(status, "🎬 Watermark lag raha hai (2-pass encoding)…")
+                width, height, seconds = await render(src, dst)
+                thumb = await preview(dst, seconds)
                 await edit(status, "📤 Video upload ho rahi hai…")
-                await bot.send_video(
+                upload = dict(
                     chat_id=msg.chat_id, video=dst.as_uri(), supports_streaming=True,
-                    width=width, height=height,
+                    width=width, height=height, duration=max(1, round(seconds)),
+                    thumbnail=thumb,
                     message_thread_id=msg.message_thread_id if msg.is_topic_message else None,
                     read_timeout=1800, write_timeout=1800,
                     connect_timeout=60, pool_timeout=60
                 )
-                await edit(status, f"✅ Done • {min(width,height)}p • {dst.stat().st_size / 1048576:.1f} MB")
+                if "cover" in inspect.signature(bot.send_video).parameters:
+                    cover = await preview(dst, seconds, cover=True)
+                    if cover:
+                        upload["cover"] = cover
+                else:
+                    logging.warning("Video cover needs a newer python-telegram-bot")
+                try:
+                    sent = await bot.send_video(**upload)
+                except BadRequest as exc:
+                    if "cover" not in upload or not any(
+                        key in str(exc).lower() for key in ("cover", "photo", "image")
+                    ):
+                        raise
+                    logging.warning("Cover rejected, retrying with thumbnail only")
+                    upload.pop("cover")
+                    sent = await bot.send_video(**upload)
+                if sent.video:
+                    logging.info("Telegram video %sx%s, cover=%s", sent.video.width,
+                                 sent.video.height, bool(getattr(sent.video, "cover", None)))
+                await edit(status, f"✅ Done • {min(width,height)}p • {src.stat().st_size / 1048576:.1f} → {dst.stat().st_size / 1048576:.1f} MB")
+    except SizeLimitError:
+        await edit(status, "15% size limit mein video fit nahi hui. Badi file upload nahi ki gayi.")
     except Exception:
         logging.exception("Video processing failed")
         await edit(status, "❌ Video process ya upload nahi ho payi. Bot logs check karein.")
